@@ -216,6 +216,88 @@ async fn streaming_chunks() {
     assert!(chunks >= 1, "should have received at least one chunk");
 }
 
+/// Cancelling a pending body read closes the request without allowing a later
+/// read to replace the buffer still owned by WinHTTP.
+#[cfg(native_winhttp)]
+#[tokio::test]
+async fn cancelled_chunk_cannot_resume_body() {
+    use futures_util::task::noop_waker_ref;
+    use std::{
+        future::Future,
+        io::{Read, Write},
+        net::TcpListener,
+        sync::mpsc,
+        task::{Context, Poll},
+    };
+
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind test server");
+    let address = listener.local_addr().expect("test server address");
+    let (dropped_tx, dropped_rx) = mpsc::channel();
+    let server = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().expect("accept request");
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .expect("set request timeout");
+
+        let mut request = Vec::new();
+        let mut buffer = [0u8; 1024];
+        while !request.windows(4).any(|window| window == b"\r\n\r\n") {
+            let read = stream.read(&mut buffer).expect("read request");
+            assert_ne!(read, 0, "client closed before sending request headers");
+            request.extend_from_slice(&buffer[..read]);
+        }
+
+        stream
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\n")
+            .expect("write response headers");
+        stream.flush().expect("flush response headers");
+
+        dropped_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("client should drop pending chunk future");
+        stream
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .expect("set disconnect timeout");
+        let mut probe = [0u8; 1];
+        match stream.read(&mut probe) {
+            Ok(0) => {}
+            Err(err)
+                if !matches!(
+                    err.kind(),
+                    std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
+                ) => {}
+            other => {
+                panic!(
+                    "expected client request cancellation to close or reset connection, got {other:?}"
+                )
+            }
+        }
+    });
+
+    let mut response = Client::builder()
+        .no_proxy()
+        .build()
+        .expect("client build")
+        .get(format!("http://{address}/cancel"))
+        .send()
+        .await
+        .expect("response headers");
+
+    let mut first_read = Box::pin(response.chunk());
+    let mut context = Context::from_waker(noop_waker_ref());
+    assert!(matches!(first_read.as_mut().poll(&mut context), Poll::Pending));
+    drop(first_read);
+    dropped_tx.send(()).expect("server thread waiting");
+
+    let error = response
+        .chunk()
+        .await
+        .expect_err("cancelled body cannot resume");
+    assert!(error.is_body(), "unexpected error after cancellation: {error}");
+
+    server.join().expect("test server thread");
+}
+
 #[cfg(native_winhttp)]
 #[test]
 fn thread_local_client_drops_cleanly_at_process_exit() {

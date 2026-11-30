@@ -186,7 +186,8 @@ pub(crate) struct RequestState {
     /// Request-handle close tracking.
     close: Mutex<RequestClosePhase>,
     /// Buffer for the current in-flight `WinHttpReadData`.
-    /// Stored here (not on the future stack) so it survives future-drop.
+    /// Stored here so WinHTTP's retained callback `Arc<RequestState>` owns it
+    /// until `HANDLE_CLOSING` consumes that reference.
     pub read_buffer: Mutex<Option<BytesMut>>,
     /// Request body for `WinHttpSendRequest` / `WinHttpWriteData`.
     ///
@@ -1458,6 +1459,12 @@ pub(crate) async fn read_chunk(
     url: &Url,
 ) -> Result<Option<bytes::Bytes>, Error> {
     let state = &handle.state;
+    if *state.lock_close_phase() != RequestClosePhase::Open {
+        return Err(Error::body(
+            "response body stream is closed after an earlier cancellation or error",
+        )
+        .with_url(url.clone()));
+    }
 
     // Allocate a fixed 8 KiB buffer.  WinHttpReadData behaves like recv():
     // it returns as soon as *any* data arrives (the buffer size is a maximum,
@@ -1468,10 +1475,14 @@ pub(crate) async fn read_chunk(
     let buf = BytesMut::with_capacity(READ_BUF_SIZE);
 
     // Read data -- the buffer is moved into the closure and stored in
-    // shared state for cancellation safety.  `Option::insert` returns
-    // `&mut BytesMut`, so the pointer is derived within the same lock
-    // scope that placed the buffer -- no Option check needed.
-    //
+    // shared state for cancellation safety. If this future is dropped while
+    // WinHTTP owns the buffer, close the request but leave the buffer in
+    // RequestState. WinHTTP's retained callback Arc keeps it alive until
+    // HANDLE_CLOSING consumes that reference.
+    let cancellation = scopeguard::guard(handle, |handle| {
+        handle.state.request_close(handle.handle);
+    });
+
     // The raw pointer is computed inside the closure to avoid holding it
     // across the await point (which would make the future !Send).
     let h_read = handle.as_send();
@@ -1480,9 +1491,15 @@ pub(crate) async fn read_chunk(
             // Safe to recover from poison: `read_buffer` is an
             // `Option<BytesMut>` slot -- no multi-field invariant.
             let mut guard = lock_or_clear(&state.read_buffer);
+            if guard.is_some() {
+                return Err(Error::body(
+                    "response body read was cancelled; body stream is no longer usable",
+                )
+                .with_url(url.clone()));
+            }
             let buf_ref = guard.insert(buf);
             let spare = buf_ref.spare_capacity_mut();
-            (spare.as_ptr() as *mut std::ffi::c_void, spare.len())
+            (spare.as_mut_ptr().cast(), spare.len())
         };
         abi::winhttp_read_data(h_read.as_mut_ptr(), buf_ptr, buf_capacity).url_context(url)
     })
@@ -1492,6 +1509,7 @@ pub(crate) async fn read_chunk(
     if read == 0 {
         // EOF -- release the buffer and signal end-of-body.
         lock_or_clear(&state.read_buffer).take();
+        let _ = scopeguard::ScopeGuard::into_inner(cancellation);
         return Ok(None);
     }
 
@@ -1511,6 +1529,7 @@ pub(crate) async fn read_chunk(
         ))
         .with_url(url.clone()))
     } else {
+        let _ = scopeguard::ScopeGuard::into_inner(cancellation);
         // SAFETY: `buf` was allocated with `BytesMut::with_capacity(to_read)`
         // and passed to `WinHttpReadData` which wrote exactly `read` bytes.
         unsafe {
@@ -1855,6 +1874,22 @@ mod tests {
         abi::set_event(raw_event)
             .expect("wait timeout must not close an event WinHTTP may still signal");
         abi::close_event_handle(raw_event);
+    }
+
+    #[test]
+    fn read_chunk_rejects_closed_request_before_starting_io() {
+        let state = Arc::new(RequestState::new_test());
+        state.request_close_with(|| Ok(()));
+        let handle = WinHttpRequestHandle {
+            handle: std::ptr::null_mut(),
+            state: Arc::clone(&state),
+        };
+        let url: Url = "http://localhost/closed".parse().unwrap();
+
+        let err = futures_executor::block_on(read_chunk(&handle, &url))
+            .expect_err("closed request must reject read_chunk");
+        assert!(err.is_body(), "expected body error, got {err:?}");
+        assert!(lock_or_clear(&state.read_buffer).is_none());
     }
 
     #[tokio::test]

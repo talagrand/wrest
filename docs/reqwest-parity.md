@@ -294,7 +294,7 @@ Each row is a single public API item. Status meanings:
 | `text_with_charset()` | ✓ | ✓ | ✅ | Same BOM and `Content-Type` precedence as `text()`; uses the caller's charset when neither is present. |
 | `json()` | ✓ | ✓ | ✅ | behind `json` feature |
 | `bytes()` | ✓ | ✓ | ✅ | |
-| `chunk()` | ✓ | ✓ | ✅ | |
+| `chunk()` | ✓ | ✓ | ✅ | Dropping an in-flight `chunk()` future cancels the request; subsequent `chunk()` calls return an error. |
 | `bytes_stream()` | ✓ | ✓ | ✅ | |
 | `error_for_status()` | ✓ | ✓ | ✅ | |
 | `error_for_status_ref()` | ✓ | ✓ | ✅ | |
