@@ -11,13 +11,14 @@ use crate::{
     error::{ContextError, Error},
     proxy::{ProxyAction, ProxyConfig},
     redirect::{self, Policy},
+    threadpool::defer_cleanup,
     url::Url,
     util::lock_or_clear,
 };
 use bytes::BytesMut;
 use http::{StatusCode, Version};
 use std::sync::{
-    Arc, Condvar, Mutex,
+    Arc, Mutex,
     atomic::{AtomicU32, Ordering},
 };
 use windows_sys::Win32::Networking::WinHttp::*;
@@ -64,43 +65,15 @@ impl SendPtr {
     }
 }
 
-/// Close/drain state for one request handle.
-struct RequestCloseState {
-    closed: bool,
-    active_callbacks: usize,
-}
-
-#[cfg(debug_assertions)]
-thread_local! {
-    static WINHTTP_CALLBACK_STACK: std::cell::RefCell<Vec<usize>> =
-    const { std::cell::RefCell::new(Vec::new()) };
-}
-
-#[cfg(debug_assertions)]
-struct WinHttpCallbackStackGuard {
-    request: usize,
-}
-
-#[cfg(debug_assertions)]
-impl WinHttpCallbackStackGuard {
-    fn enter(request: usize) -> Self {
-        WINHTTP_CALLBACK_STACK.with(|stack| stack.borrow_mut().push(request));
-        Self { request }
-    }
-}
-
-#[cfg(debug_assertions)]
-impl Drop for WinHttpCallbackStackGuard {
-    fn drop(&mut self) {
-        WINHTTP_CALLBACK_STACK.with(|stack| {
-            let popped = stack.borrow_mut().pop();
-            debug_assert_eq!(
-                popped,
-                Some(self.request),
-                "WinHTTP callback stack tracking became unbalanced"
-            );
-        });
-    }
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+enum RequestClosePhase {
+    #[default]
+    /// The request handle has not been closed.
+    Open,
+    /// `WinHttpCloseHandle` has been called (or is in progress); waiting for `HANDLE_CLOSING`.
+    Closing,
+    /// WinHTTP delivered `HANDLE_CLOSING` and released the callback context.
+    Closed,
 }
 
 /// RAII wrapper for a raw WinHTTP handle (`*mut c_void`).
@@ -110,12 +83,23 @@ impl Drop for WinHttpCallbackStackGuard {
 pub(crate) struct WinHttpHandle(pub *mut core::ffi::c_void);
 
 impl WinHttpHandle {
-    /// Convert this generic handle into a request handle that waits for
-    /// `HANDLE_CLOSING` before drop returns.
-    fn into_request_handle(mut self, state: Arc<RequestState>) -> WinHttpRequestHandle {
+    /// Install the retained callback context and convert this generic handle
+    /// into an asynchronously closing request handle.
+    fn into_request_handle(
+        mut self,
+        state: Arc<RequestState>,
+        context: CallbackContext<RequestState>,
+    ) -> Result<WinHttpRequestHandle, Error> {
+        abi::winhttp_set_option_usize(self.0, WINHTTP_OPTION_CONTEXT_VALUE, context.as_raw())?;
+        let _ = context.into_raw();
+
         let handle = self.0;
         self.0 = std::ptr::null_mut();
-        WinHttpRequestHandle { handle, state }
+        Ok(WinHttpRequestHandle { handle, state })
+    }
+
+    fn take_raw(&mut self) -> SendPtr {
+        SendPtr(std::mem::replace(&mut self.0, std::ptr::null_mut()) as usize)
     }
 }
 
@@ -199,9 +183,8 @@ pub(crate) struct RequestState {
     pub verbose: bool,
     /// TLS failure detail flags captured from `SECURE_FAILURE` callback.
     pub tls_failure_flags: AtomicU32,
-    /// Close/drain state for the request handle.
-    close_state: Mutex<RequestCloseState>,
-    close_idle: Condvar,
+    /// Request-handle close tracking.
+    close: Mutex<RequestClosePhase>,
     /// Buffer for the current in-flight `WinHttpReadData`.
     /// Stored here (not on the future stack) so it survives future-drop.
     pub read_buffer: Mutex<Option<BytesMut>>,
@@ -222,9 +205,9 @@ pub(crate) struct RequestState {
     pub current_origin: Mutex<Origin>,
     /// Set by a callback that decided to abort the request itself
     /// (e.g. failed sensitive-header strip on a cross-origin redirect).
-    /// `Drop` checks this to skip a double `WinHttpCloseHandle` and
-    /// `callback_error_to_error` takes the reason instead of returning
-    /// the generic `OPERATION_CANCELLED`.
+    /// `abort_from_callback` closes the handle via `request_close` (which is
+    /// idempotent with `Drop`), and `callback_error_to_error` takes the stashed
+    /// reason instead of returning the generic `OPERATION_CANCELLED`.
     pub callback_abort: Mutex<CallbackAbort>,
 }
 
@@ -259,11 +242,7 @@ impl RequestState {
             signal: CompletionSignal::new(),
             verbose,
             tls_failure_flags: AtomicU32::new(0),
-            close_state: Mutex::new(RequestCloseState {
-                closed: false,
-                active_callbacks: 0,
-            }),
-            close_idle: Condvar::new(),
+            close: Mutex::new(RequestClosePhase::Open),
             read_buffer: Mutex::new(None),
             send_body: Mutex::new(None),
             current_origin: Mutex::new(origin),
@@ -276,25 +255,8 @@ impl RequestState {
         Self::new(cfg!(feature = "tracing"), Origin::new("http", "test.local", 80))
     }
 
-    fn enter_callback(&self) -> RequestCallbackGuard<'_> {
-        let mut close_state = self.lock_close_state();
-        // Mirror `checked_sub` in the drop path: overflow here would
-        // mean an unbalanced increment, which is a real bug -- panic
-        // rather than silently wrap or saturate (saturating would
-        // deadlock `wait_closed_and_idle` forever).
-        close_state.active_callbacks = close_state
-            .active_callbacks
-            .checked_add(1)
-            .expect("active_callbacks overflow");
-        RequestCallbackGuard { request: self }
-    }
-
     fn mark_final_callback_seen(&self) {
-        let mut close_state = self.lock_close_state();
-        close_state.closed = true;
-        if close_state.active_callbacks == 0 {
-            self.close_idle.notify_all();
-        }
+        *self.lock_close_phase() = RequestClosePhase::Closed;
     }
 
     /// Close the WinHTTP handle from inside a callback and stash the
@@ -311,67 +273,42 @@ impl RequestState {
             }
             *guard = CallbackAbort::Aborted(Some(reason));
         }
-        // Reason already stashed; a close failure here (null handle,
-        // racing double-close) doesn't change the formal property the
-        // awaiter relies on.
-        let _ = abi::close_winhttp_handle(handle);
+        // Close once; `request_close` prevents `WinHttpRequestHandle::drop`
+        // from calling `WinHttpCloseHandle` a second time.
+        self.request_close(handle);
     }
 
-    fn wait_closed_and_idle(&self) {
-        let mut close_state = self.lock_close_state();
-        while !close_state.closed || close_state.active_callbacks != 0 {
-            close_state = match self.close_idle.wait(close_state) {
-                Ok(guard) => guard,
-                Err(poisoned) => {
-                    warn!("WinHTTP request close-state mutex poisoned while waiting; recovering");
-                    self.close_state.clear_poison();
-                    poisoned.into_inner()
-                }
-            };
-        }
+    fn request_close(&self, handle: *mut core::ffi::c_void) {
+        self.request_close_with(|| abi::close_winhttp_handle(handle));
     }
 
-    fn lock_close_state(&self) -> std::sync::MutexGuard<'_, RequestCloseState> {
-        match self.close_state.lock() {
-            Ok(guard) => guard,
-            Err(poisoned) => {
-                warn!("WinHTTP request close-state mutex poisoned; recovering");
-                self.close_state.clear_poison();
-                poisoned.into_inner()
+    fn request_close_with(&self, close: impl FnOnce() -> Result<(), u32>) {
+        {
+            let mut phase = self.lock_close_phase();
+            if *phase != RequestClosePhase::Open {
+                return;
             }
+            *phase = RequestClosePhase::Closing;
+        }
+
+        if let Err(_code) = close() {
+            warn!(
+                win32_error = _code,
+                "WinHttpCloseHandle failed; leaking request callback context"
+            );
         }
     }
-}
 
-struct RequestCallbackGuard<'a> {
-    request: &'a RequestState,
-}
-
-impl Drop for RequestCallbackGuard<'_> {
-    fn drop(&mut self) {
-        let mut close_state = self.request.lock_close_state();
-        let Some(remaining) = close_state.active_callbacks.checked_sub(1) else {
-            warn!("WinHTTP callback activity underflow; ignoring duplicate exit");
-            return;
-        };
-        close_state.active_callbacks = remaining;
-        if close_state.closed && remaining == 0 {
-            self.request.close_idle.notify_all();
-        }
+    fn lock_close_phase(&self) -> std::sync::MutexGuard<'_, RequestClosePhase> {
+        lock_or_clear(&self.close)
     }
 }
 
 /// RAII wrapper for an in-flight WinHTTP request handle.
 ///
-/// `Drop` calls `WinHttpCloseHandle` and then blocks until both:
-///
-/// 1. WinHTTP has delivered `WINHTTP_CALLBACK_STATUS_HANDLE_CLOSING` (the
-///    final callback for this request); and
-/// 2. no other WinHTTP callback is currently active for this request.
-///
-/// This drains request-state access, not callback return instructions.
-/// [`WinHttpSession`] separately makes a best-effort wait for WinHTTP's unload
-/// notification before its own drop returns.
+/// `Drop` calls `WinHttpCloseHandle` once without blocking; WinHTTP's retained
+/// callback context keeps `RequestState` alive until `HANDLE_CLOSING`, and
+/// session teardown waits for `WINHTTP_OPTION_UNLOAD_NOTIFY_EVENT`.
 pub(crate) struct WinHttpRequestHandle {
     handle: *mut core::ffi::c_void,
     state: Arc<RequestState>,
@@ -391,25 +328,7 @@ impl WinHttpRequestHandle {
 
 impl Drop for WinHttpRequestHandle {
     fn drop(&mut self) {
-        #[cfg(debug_assertions)]
-        {
-            let request = Arc::as_ptr(&self.state) as usize;
-            WINHTTP_CALLBACK_STACK.with(|stack| {
-                debug_assert!(
-                    !stack.borrow().contains(&request),
-                    "WinHttpRequestHandle dropped while inside its own WinHTTP callback; \
-                     this suggests an executor/waker synchronously polled from wake"
-                );
-            });
-        }
-
-        if lock_or_clear(&self.state.callback_abort).is_aborted() {
-            // Callback already closed the handle; still wait for
-            // HANDLE_CLOSING before the Arc<RequestState> can drop.
-            self.state.wait_closed_and_idle();
-        } else if abi::close_winhttp_handle(self.handle) {
-            self.state.wait_closed_and_idle();
-        }
+        self.state.request_close(self.handle);
         self.handle = std::ptr::null_mut();
     }
 }
@@ -433,8 +352,8 @@ unsafe impl Sync for RequestState {}
 /// WinHTTP status callback function.
 ///
 /// This is registered via `WinHttpSetStatusCallback` on the session handle and
-/// inherited by all child handles. It uses [`CallbackContext::borrow_raw`] to
-/// access the per-request `RequestState` and signals the `CompletionSignal`.
+/// inherited by all child handles. Ordinary request callbacks borrow the
+/// retained context; `HANDLE_CLOSING` consumes its `Arc`.
 ///
 /// # Safety
 ///
@@ -474,23 +393,15 @@ unsafe fn winhttp_callback_body(
     lpv_info: *mut std::ffi::c_void,
     dw_info_length: u32,
 ) {
-    #[cfg(debug_assertions)]
-    let _callback_stack_guard = WinHttpCallbackStackGuard::enter(dw_context);
-
     if dw_status == WINHTTP_CALLBACK_STATUS_HANDLE_CLOSING {
-        let state: Arc<RequestState> =
-            unsafe { CallbackContext::<RequestState>::clone_arc_from_raw(dw_context) };
-        // Release the retained context first and skip `enter_callback`:
-        // a panic in the counter increment would be swallowed by
-        // `catch_unwind` and leave `wait_closed_and_idle` hanging.
-        // SAFETY: HANDLE_CLOSING is the final callback for this context.
-        unsafe { CallbackContext::<RequestState>::drop_raw(dw_context) };
+        // SAFETY: HANDLE_CLOSING owns WinHTTP's retained context reference.
+        let state = unsafe { CallbackContext::<RequestState>::take_arc_from_raw(dw_context) };
         state.mark_final_callback_seen();
         return;
     }
 
-    let state: &RequestState = unsafe { CallbackContext::<RequestState>::borrow_raw(dw_context) };
-    let _callback_guard = state.enter_callback();
+    // WinHTTP guarantees HANDLE_CLOSING cannot overlap another callback for this handle.
+    let state = unsafe { CallbackContext::<RequestState>::borrow_raw(dw_context) };
 
     match dw_status {
         WINHTTP_CALLBACK_STATUS_SENDREQUEST_COMPLETE => {
@@ -756,27 +667,92 @@ pub(crate) struct SessionConfig {
     pub http1_only: bool,
 }
 
-/// An open WinHTTP session with the callback installed.
-///
-/// Drop waits at most five seconds for the unload notification. On timeout,
-/// callbacks may still be active, so the unload event is intentionally retained.
+/// Maximum wait for `WINHTTP_OPTION_UNLOAD_NOTIFY_EVENT` on the background
+/// cleanup worker. On timeout, `RegisteredUnloadEvent::wait` leaves the event
+/// open and returns `Err`, causing `defer_cleanup` to retain and pin the DLL
+/// for process lifetime while releasing the threadpool worker thread.
+const SESSION_UNLOAD_WAIT_TIMEOUT_MS: u32 = 30_000;
+
+/// An open WinHTTP session with callback and unload-drain state installed.
 pub(crate) struct WinHttpSession {
     pub handle: WinHttpHandle,
+    unload_event: RegisteredUnloadEvent,
     pub verbose: bool,
-    unload_event: Option<abi::WinHttpUnloadEvent>,
+}
+
+/// Manual-reset event registered with `WINHTTP_OPTION_UNLOAD_NOTIFY_EVENT`.
+///
+/// Intentionally has no `Drop` impl: WinHTTP requires the registered event
+/// handle to remain valid until signaled, so dropping this value on an error
+/// or timeout path leaves the handle open rather than closing it behind
+/// WinHTTP's back. [`Self::wait`] closes the handle once WinHTTP signals it.
+struct RegisteredUnloadEvent(SendPtr);
+
+impl RegisteredUnloadEvent {
+    fn register(session_handle: abi::RawWinHttpHandle) -> Result<Self, Error> {
+        let raw = abi::create_manual_reset_event()?;
+        if let Err(err) =
+            abi::winhttp_set_option_handle(session_handle, WINHTTP_OPTION_UNLOAD_NOTIFY_EVENT, raw)
+        {
+            abi::close_event_handle(raw);
+            return Err(err);
+        }
+        Ok(Self(SendPtr(raw as usize)))
+    }
+
+    fn take(&mut self) -> Self {
+        Self(std::mem::replace(&mut self.0, SendPtr(0)))
+    }
+
+    fn wait(self) -> Result<(), u32> {
+        self.wait_bounded(SESSION_UNLOAD_WAIT_TIMEOUT_MS)
+    }
+
+    fn wait_bounded(self, timeout_ms: u32) -> Result<(), u32> {
+        let raw = self.0.as_mut_ptr();
+        abi::wait_for_event_bounded(raw, timeout_ms)?;
+        abi::close_event_handle(raw);
+        Ok(())
+    }
+}
+
+/// Resources handed to the background session-shutdown work item.
+///
+/// Neither field has a `Drop` impl, so dropping this struct on a submission
+/// failure leaks the session and unload-event handles rather than closing
+/// resources WinHTTP may still use.
+struct SessionCloseContext {
+    handle: SendPtr,
+    unload_event: RegisteredUnloadEvent,
+}
+
+fn close_session_and_wait(context: SessionCloseContext) -> Result<(), u32> {
+    let SessionCloseContext {
+        handle,
+        unload_event,
+    } = context;
+    abi::close_winhttp_handle(handle.as_mut_ptr())?;
+    unload_event.wait()
 }
 
 impl Drop for WinHttpSession {
     fn drop(&mut self) {
-        let handle = std::mem::replace(&mut self.handle.0, std::ptr::null_mut());
-        if !abi::close_winhttp_handle(handle) {
-            warn!("Failed to close WinHTTP session; skipping unload notification wait");
+        let context = SessionCloseContext {
+            handle: self.handle.take_raw(),
+            unload_event: self.unload_event.take(),
+        };
+        if abi::process_shutdown_in_progress() {
+            // Worker threads are already terminated during process exit; leave
+            // OS handles for the kernel to reclaim.
             return;
         }
-        if let Some(event) = &mut self.unload_event
-            && let Err(_error) = event.wait(5_000)
-        {
-            warn!(error = %_error, "Failed to wait for WinHTTP session callbacks");
+        if let Err((_error, _cleanup)) = defer_cleanup(move || close_session_and_wait(context)) {
+            // `defer_cleanup` already retained/pinned the module; dropping
+            // `_cleanup` intentionally leaves the native handles open.
+            warn!(
+                win32_error = _error,
+                "failed to defer WinHTTP session shutdown; leaking session handles"
+            );
         }
     }
 }
@@ -801,14 +777,12 @@ impl WinHttpSession {
             WINHTTP_FLAG_ASYNC,
         )?;
 
-        let handle = WinHttpHandle(h_session);
-        let unload_event = abi::WinHttpUnloadEvent::new(handle.0).ok();
-        // Attempt to install the unload fence before registering any callback,
-        // including null-context session/connection callbacks and error paths.
+        let session_handle = WinHttpHandle(h_session);
+        let unload_event = RegisteredUnloadEvent::register(session_handle.0)?;
         let session = Self {
-            handle,
-            verbose: config.verbose,
+            handle: session_handle,
             unload_event,
+            verbose: config.verbose,
         };
 
         // Install the status callback on the session (inherited by all children).
@@ -992,18 +966,10 @@ pub(crate) async fn execute_request(
     // Drop the raw request handle pointer so it does not live across await points
     let _ = h_request;
 
-    // Park a context strong ref for the WinHTTP callback. On `SetOption`
-    // failure the plain `WinHttpHandle::drop` closes without draining --
-    // safe for request state, since the null-`dw_context` guard short-circuits
-    // HANDLE_CLOSING. The session unload event still fences callback return.
-    let ctx = CallbackContext::<RequestState>::new(&state);
-    abi::winhttp_set_option_usize(request_handle.0, WINHTTP_OPTION_CONTEXT_VALUE, ctx.as_raw())
-        .map_err(|e| e.with_url(url.clone()))?;
-    let _ = ctx.into_raw();
-
-    // Context installed: upgrade to the draining wrapper so any later
-    // setup failure (proxy, cert, ...) drops through `wait_closed_and_idle`.
-    let request_handle = request_handle.into_request_handle(Arc::clone(&state));
+    let context = CallbackContext::<RequestState>::new(&state);
+    let request_handle = request_handle
+        .into_request_handle(Arc::clone(&state), context)
+        .url_context(url)?;
 
     // Apply per-request proxy override.
     // The session was opened with a single proxy URL, but the resolved
@@ -1373,6 +1339,7 @@ impl CertlessRedirectRetry {
         // for another send; its *current* URL must be HTTPS before the
         // no-client-cert option can be set.
         if lock_or_clear(&state.callback_abort).is_aborted()
+            || *state.lock_close_phase() != RequestClosePhase::Open
             || !abi::winhttp_query_option_url(handle.raw(), WINHTTP_OPTION_URL)
                 .and_then(|current| Url::parse(&current).ok())
                 .is_some_and(|current| current.is_https)
@@ -1732,8 +1699,11 @@ impl From<SignalCancelled> for Error {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::task::Poll;
-    use std::time::Duration;
+    use std::{
+        sync::mpsc,
+        task::{Context, Poll, Waker},
+        time::Duration,
+    };
 
     #[test]
     fn certless_redirect_retry_eligibility_cases() {
@@ -1854,6 +1824,37 @@ mod tests {
     // -- describe_tls_failure (data-driven) --
 
     // -- Session-level config variants (proxy / redirect policy) --
+
+    #[test]
+    fn unload_event_retained_on_incomplete_teardown() {
+        // 1. Session-close failure leaves the registered event open.
+        let raw_event = abi::create_manual_reset_event().expect("event creation should succeed");
+        let context = SessionCloseContext {
+            handle: SendPtr(0),
+            unload_event: RegisteredUnloadEvent(SendPtr(raw_event as usize)),
+        };
+        assert_eq!(
+            close_session_and_wait(context),
+            Err(windows_sys::Win32::Foundation::ERROR_INVALID_HANDLE)
+        );
+        abi::set_event(raw_event)
+            .expect("close failure must not close an event WinHTTP may still signal");
+        assert_eq!(
+            RegisteredUnloadEvent(SendPtr(raw_event as usize)).wait_bounded(0),
+            Ok(()),
+            "signaled event should close cleanly once observed"
+        );
+
+        // 2. Bounded wait timeout leaves the registered event open.
+        let raw_event = abi::create_manual_reset_event().expect("event creation should succeed");
+        assert_eq!(
+            RegisteredUnloadEvent(SendPtr(raw_event as usize)).wait_bounded(1),
+            Err(windows_sys::Win32::Foundation::WAIT_TIMEOUT)
+        );
+        abi::set_event(raw_event)
+            .expect("wait timeout must not close an event WinHTTP may still signal");
+        abi::close_event_handle(raw_event);
+    }
 
     #[tokio::test]
     async fn session_config_variants() {
@@ -2405,14 +2406,79 @@ mod tests {
         }
     }
 
-    /// `mark_final_callback_seen` must call `notify_all` even when no
-    /// callback was ever active -- the quiescent close path that fires
-    /// when `HANDLE_CLOSING` arrives with no other callbacks in flight.
     #[test]
-    fn mark_final_callback_seen_quiescent_notifies() {
+    fn request_close_state_table() {
+        use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
+
+        // Direct `Open -> Closed` transition when `HANDLE_CLOSING` arrives first.
+        let direct = RequestState::new_test();
+        direct.mark_final_callback_seen();
+        assert_eq!(*direct.lock_close_phase(), RequestClosePhase::Closed);
+
+        let close_calls = AtomicUsize::new(0);
         let state = RequestState::new_test();
+        state.request_close_with(|| {
+            close_calls.fetch_add(1, AtomicOrdering::Relaxed);
+            Ok(())
+        });
+        state.request_close_with(|| {
+            close_calls.fetch_add(1, AtomicOrdering::Relaxed);
+            Ok(())
+        });
+        assert_eq!(close_calls.load(AtomicOrdering::Relaxed), 1);
+        assert_eq!(*state.lock_close_phase(), RequestClosePhase::Closing);
+
         state.mark_final_callback_seen();
-        assert!(state.lock_close_state().closed);
+        assert_eq!(*state.lock_close_phase(), RequestClosePhase::Closed);
+
+        let failed = RequestState::new_test();
+        failed.request_close_with(|| {
+            close_calls.fetch_add(1, AtomicOrdering::Relaxed);
+            Err(1234)
+        });
+        failed.request_close_with(|| {
+            close_calls.fetch_add(1, AtomicOrdering::Relaxed);
+            Ok(())
+        });
+        assert_eq!(close_calls.load(AtomicOrdering::Relaxed), 2);
+        assert_eq!(*failed.lock_close_phase(), RequestClosePhase::Closing);
+        failed.mark_final_callback_seen();
+        assert_eq!(*failed.lock_close_phase(), RequestClosePhase::Closed);
+    }
+
+    #[test]
+    fn concurrent_request_close_calls_native_close_once() {
+        use std::sync::{
+            Barrier,
+            atomic::{AtomicUsize, Ordering as AtomicOrdering},
+        };
+
+        const CALLERS: usize = 8;
+        let state = Arc::new(RequestState::new_test());
+        let close_calls = Arc::new(AtomicUsize::new(0));
+        let barrier = Arc::new(Barrier::new(CALLERS));
+        let mut threads = Vec::new();
+
+        for _ in 0..CALLERS {
+            let state = Arc::clone(&state);
+            let close_calls = Arc::clone(&close_calls);
+            let barrier = Arc::clone(&barrier);
+            threads.push(std::thread::spawn(move || {
+                barrier.wait();
+                state.request_close_with(|| {
+                    close_calls.fetch_add(1, AtomicOrdering::Relaxed);
+                    Ok(())
+                });
+            }));
+        }
+        for thread in threads {
+            thread.join().unwrap();
+        }
+
+        assert_eq!(close_calls.load(AtomicOrdering::Relaxed), 1);
+        assert_eq!(*state.lock_close_phase(), RequestClosePhase::Closing);
+        state.mark_final_callback_seen();
+        assert_eq!(*state.lock_close_phase(), RequestClosePhase::Closed);
     }
 
     // ---------------------------------------------------------------------
@@ -2454,20 +2520,17 @@ mod tests {
         Pending,
     }
 
-    /// Drive `winhttp_callback` and return (poll, closed, active, tls_flags).
+    /// Drive `winhttp_callback` and return (poll, closed, tls_flags).
     fn drive_callback(
         status: u32,
         lpv_info: &LpvInfo,
         info_len: u32,
-    ) -> (Poll<Result<CallbackEvent, SignalCancelled>>, bool, usize, u32) {
-        use std::task::{Context, Waker};
-
+    ) -> (Poll<Result<CallbackEvent, SignalCancelled>>, bool, u32) {
         let state = Arc::new(RequestState::new_test());
         let listener = state.signal.listen();
         let ctx = CallbackContext::new(&state);
 
-        // SAFETY: `ctx` keeps the Arc alive across the call; non-HANDLE_CLOSING
-        // statuses use `borrow_raw` and never call `drop_raw`.
+        // SAFETY: `ctx` keeps the retained callback Arc alive across the call.
         unsafe {
             winhttp_callback(
                 std::ptr::null_mut(),
@@ -2483,13 +2546,10 @@ mod tests {
         let mut listener = std::pin::pin!(listener);
         let poll = listener.as_mut().poll(&mut cx);
 
-        let close = state.lock_close_state();
-        let closed = close.closed;
-        let active = close.active_callbacks;
-        drop(close);
+        let closed = *state.lock_close_phase() == RequestClosePhase::Closed;
 
         let tls_flags = state.tls_failure_flags.load(Ordering::Acquire);
-        (poll, closed, active, tls_flags)
+        (poll, closed, tls_flags)
     }
 
     #[test]
@@ -2760,7 +2820,7 @@ mod tests {
         ];
 
         for case in &cases {
-            let (poll, closed, active, tls_flags) =
+            let (poll, closed, tls_flags) =
                 drive_callback(case.status, &case.lpv_info, case.info_len);
 
             match (&case.expected, poll) {
@@ -2776,7 +2836,6 @@ mod tests {
                 }
             }
 
-            assert_eq!(active, 0, "{}: active_callbacks must balance to 0", case.label);
             assert!(!closed, "{}: closed must remain false (no HANDLE_CLOSING)", case.label);
             assert_eq!(tls_flags, case.expected_tls_flags, "{}: tls_failure_flags", case.label);
         }
@@ -2802,8 +2861,7 @@ mod tests {
         }
     }
 
-    /// HANDLE_CLOSING must mark closed, drop the retained Arc, and notify
-    /// any `wait_closed_and_idle` waiter.
+    /// HANDLE_CLOSING must mark closed and drop the retained Arc.
     #[test]
     fn winhttp_callback_handle_closing_releases_retained_arc() {
         let state = Arc::new(RequestState::new_test());
@@ -2813,7 +2871,7 @@ mod tests {
         let raw = ctx.into_raw();
         assert_eq!(Arc::strong_count(&state), 2, "ref count after CallbackContext::into_raw");
 
-        // SAFETY: `raw` is live; HANDLE_CLOSING owns the sole `drop_raw` call.
+        // SAFETY: `raw` is live; HANDLE_CLOSING owns the retained reference.
         unsafe {
             winhttp_callback(
                 std::ptr::null_mut(),
@@ -2824,258 +2882,9 @@ mod tests {
             );
         }
 
-        // Retained ref + HANDLE_CLOSING-arm clone have both been dropped.
+        // HANDLE_CLOSING consumed the retained reference.
         assert_eq!(Arc::strong_count(&state), 1, "ref count after HANDLE_CLOSING");
-
-        let close = state.lock_close_state();
-        assert!(close.closed, "HANDLE_CLOSING must set closed=true");
-        assert_eq!(close.active_callbacks, 0, "active_callbacks must balance to 0");
-    }
-
-    #[test]
-    fn session_drop_without_unload_notification_still_closes_handle() {
-        let mut session = WinHttpSession::open(&SessionConfig {
-            user_agent: String::new(),
-            connect_timeout_ms: 10_000,
-            send_timeout_ms: 0,
-            read_timeout_ms: 0,
-            verbose: false,
-            max_connections_per_host: None,
-            proxy: ProxyAction::Direct,
-            redirect_policy: None,
-            http1_only: false,
-        })
-        .expect("session should open");
-        let mut event = session
-            .unload_event
-            .take()
-            .expect("notification should be available");
-        drop(session);
-        event
-            .wait(5_000)
-            .expect("session should close even without its notification waiter");
-    }
-
-    #[test]
-    fn session_drop_waits_for_handle_closing_callback_to_return() {
-        use std::sync::mpsc;
-
-        struct HeldCallback {
-            request_context: usize,
-            entered: mpsc::Sender<()>,
-            release: Mutex<mpsc::Receiver<()>>,
-        }
-
-        unsafe extern "system" fn held_callback(
-            handle: *mut core::ffi::c_void,
-            context: usize,
-            status: u32,
-            info: *mut core::ffi::c_void,
-            info_len: u32,
-        ) {
-            if context == 0 {
-                return;
-            }
-            // SAFETY: the installed context is retained until HANDLE_CLOSING.
-            let held = unsafe { CallbackContext::<HeldCallback>::clone_arc_from_raw(context) };
-            if status == WINHTTP_CALLBACK_STATUS_HANDLE_CLOSING {
-                unsafe { CallbackContext::<HeldCallback>::drop_raw(context) };
-            }
-            unsafe {
-                winhttp_callback(handle, held.request_context, status, info, info_len);
-            }
-            if status == WINHTTP_CALLBACK_STATUS_HANDLE_CLOSING {
-                let _ = held.entered.send(());
-                // Keep executing callback code after request-level bookkeeping
-                // has completed. Dropping the sender also releases us on failure.
-                let _ = lock_or_clear(&held.release).recv_timeout(Duration::from_secs(10));
-            }
-        }
-
-        let session = WinHttpSession::open(&SessionConfig {
-            user_agent: String::new(),
-            connect_timeout_ms: 10_000,
-            send_timeout_ms: 0,
-            read_timeout_ms: 0,
-            verbose: false,
-            max_connections_per_host: None,
-            proxy: ProxyAction::Direct,
-            redirect_policy: None,
-            http1_only: false,
-        })
-        .expect("session should open");
-        let connection = WinHttpHandle(
-            abi::winhttp_connect(session.handle.0, "localhost", 80)
-                .expect("connection should open"),
-        );
-        let request = WinHttpHandle(
-            abi::winhttp_open_request(connection.0, "GET", "/", false)
-                .expect("request should open"),
-        );
-        let state = Arc::new(RequestState::new_test());
-        let request_context = CallbackContext::new(&state);
-        let (entered_tx, entered_rx) = mpsc::channel();
-        let (release_tx, release_rx) = mpsc::channel();
-        let held = Arc::new(HeldCallback {
-            request_context: request_context.as_raw(),
-            entered: entered_tx,
-            release: Mutex::new(release_rx),
-        });
-        let context = CallbackContext::new(&held);
-        abi::winhttp_set_status_callback(
-            request.0,
-            Some(held_callback),
-            WINHTTP_CALLBACK_FLAG_ALL_NOTIFICATIONS,
-        )
-        .expect("callback should install");
-        abi::winhttp_set_option_usize(request.0, WINHTTP_OPTION_CONTEXT_VALUE, context.as_raw())
-            .expect("context should install");
-        let _ = context.into_raw();
-        let _ = request_context.into_raw();
-        let close_worker = std::thread::spawn(move || {
-            drop(request);
-            drop(connection);
-        });
-        let (done_tx, done_rx) = mpsc::channel();
-
-        entered_rx
-            .recv_timeout(Duration::from_secs(5))
-            .expect("final callback should run");
-        assert!(state.lock_close_state().closed, "request bookkeeping should already be complete");
-        assert_eq!(state.lock_close_state().active_callbacks, 0);
-        let worker = std::thread::spawn(move || {
-            drop(session);
-            done_tx.send(()).expect("session drop receiver should live");
-        });
-
-        assert_eq!(
-            done_rx.recv_timeout(Duration::from_millis(100)),
-            Err(mpsc::RecvTimeoutError::Timeout),
-            "session drop must not finish while the final callback is executing"
-        );
-        release_tx
-            .send(())
-            .expect("callback should still be waiting");
-        done_rx
-            .recv_timeout(Duration::from_secs(5))
-            .expect("session drain should finish");
-        worker.join().expect("session drop worker should succeed");
-        close_worker
-            .join()
-            .expect("request close worker should succeed");
-    }
-
-    // ---------------------------------------------------------------------
-    // wait_closed_and_idle: poison + transition tests
-    // ---------------------------------------------------------------------
-
-    /// Run `wait_closed_and_idle` on a worker; panic on timeout so a deadlock
-    /// surfaces as a failure instead of hanging the suite.
-    fn run_wait_with_timeout(state: &Arc<RequestState>, timeout: Duration, label: &str) {
-        use std::sync::mpsc;
-        use std::thread;
-
-        let (tx, rx) = mpsc::sync_channel::<()>(1);
-        let waiter = Arc::clone(state);
-        let _handle = thread::spawn(move || {
-            waiter.wait_closed_and_idle();
-            let _ = tx.send(());
-        });
-
-        match rx.recv_timeout(timeout) {
-            Ok(()) => {}
-            Err(_) => panic!("{label}: wait_closed_and_idle did not return within {timeout:?}"),
-        }
-    }
-
-    /// Poison `close_state` by panicking while holding the lock.
-    fn poison_close_state(state: &Arc<RequestState>) {
-        let s = Arc::clone(state);
-        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
-            let _guard = s.close_state.lock().expect("first lock should succeed");
-            panic!("simulated callback panic");
-        }));
-        assert!(state.close_state.is_poisoned(), "mutex should be poisoned");
-    }
-
-    /// Poison-recovery: must not deadlock when the underlying state is
-    /// already terminal.
-    #[test]
-    fn wait_closed_and_idle_poison_recovery_table() {
-        struct Case {
-            label: &'static str,
-            prepare: fn(&RequestState),
-            poison: bool,
-        }
-
-        let cases = [
-            Case {
-                label: "already closed and idle, healthy mutex",
-                prepare: |s| {
-                    let mut g = s.lock_close_state();
-                    g.closed = true;
-                    g.active_callbacks = 0;
-                },
-                poison: false,
-            },
-            Case {
-                label: "already closed and idle, poisoned mutex",
-                prepare: |s| {
-                    let mut g = s.lock_close_state();
-                    g.closed = true;
-                    g.active_callbacks = 0;
-                },
-                poison: true,
-            },
-            Case {
-                label: "mark_final_callback_seen + poisoned mutex",
-                prepare: |s| s.mark_final_callback_seen(),
-                poison: true,
-            },
-        ];
-
-        for case in &cases {
-            let state = Arc::new(RequestState::new_test());
-            (case.prepare)(&state);
-            if case.poison {
-                poison_close_state(&state);
-            }
-            run_wait_with_timeout(&state, Duration::from_secs(5), case.label);
-        }
-    }
-
-    /// Wakes when another thread transitions active -> closed+idle.
-    #[test]
-    fn wait_closed_and_idle_wakes_on_async_transition() {
-        use std::sync::mpsc;
-        use std::thread;
-
-        let state = Arc::new(RequestState::new_test());
-        // Simulate an in-flight callback (active=1) before any waiter starts.
-        {
-            let mut g = state.lock_close_state();
-            g.active_callbacks = 1;
-        }
-
-        let (tx, rx) = mpsc::sync_channel::<()>(1);
-        let waiter = Arc::clone(&state);
-        let _handle = thread::spawn(move || {
-            waiter.wait_closed_and_idle();
-            let _ = tx.send(());
-        });
-
-        // Give the waiter time to enter the condvar wait.
-        thread::sleep(Duration::from_millis(50));
-
-        // Simulate the callback finishing then HANDLE_CLOSING firing.
-        {
-            let mut g = state.lock_close_state();
-            g.active_callbacks = 0;
-        }
-        state.mark_final_callback_seen();
-
-        rx.recv_timeout(Duration::from_secs(5))
-            .expect("wait_closed_and_idle should return after closed=true && active=0");
+        assert_eq!(*state.lock_close_phase(), RequestClosePhase::Closed);
     }
 
     // ---- cross-origin redirect header stripping ----
@@ -3361,9 +3170,7 @@ mod tests {
             let wide: Vec<u16> = case.redirect_to.encode_utf16().collect();
             let char_count = u32::try_from(wide.len()).expect("character count fits in u32");
 
-            // SAFETY: `ctx` keeps the Arc alive across the call.
-            // STATUS_REDIRECT is not HANDLE_CLOSING so the callback uses
-            // `borrow_raw` and never `drop_raw`.
+            // SAFETY: `ctx` keeps the retained callback Arc alive across the call.
             unsafe {
                 winhttp_callback(
                     std::ptr::null_mut(),
@@ -3404,11 +3211,13 @@ mod tests {
                 );
             }
             drop(abort);
-            let close = state.lock_close_state();
-            assert_eq!(close.active_callbacks, 0, "{}: active_callbacks must balance", case.label,);
-            // Null handle -> close_winhttp_handle is a no-op, so
-            // `closed` stays false even on the abort path.
-            assert!(!close.closed, "{}: STATUS_REDIRECT must not mark closed", case.label,);
+            // Closing the null test handle fails, leaving phase at Closing rather than Closed.
+            assert_ne!(
+                *state.lock_close_phase(),
+                RequestClosePhase::Closed,
+                "{}: STATUS_REDIRECT must not mark closed",
+                case.label,
+            );
         }
     }
 
@@ -3482,15 +3291,9 @@ mod tests {
         }
     }
 
-    /// `WinHttpRequestHandle::Drop` must return on every routing
-    /// branch; a wrong branch deadlocks on `wait_closed_and_idle`.
-    /// Drives the two null-handle branches (branch 2 needs a real
-    /// WinHTTP handle, exercised by integration tests). Each case
-    /// runs Drop on a worker thread with a 5s timeout.
+    /// `WinHttpRequestHandle::Drop` must return promptly on every close phase.
     #[test]
     fn winhttp_request_handle_drop_routing_cases() {
-        use std::sync::mpsc;
-
         struct Case {
             label: &'static str,
             seed_abort: bool,
@@ -3499,12 +3302,12 @@ mod tests {
 
         let cases = &[
             Case {
-                label: "aborted: skip second close, wait returns because HANDLE_CLOSING pre-seeded",
+                label: "callback abort close failure followed by late HANDLE_CLOSING",
                 seed_abort: true,
                 seed_closed: true,
             },
             Case {
-                label: "not aborted, null handle: close returns false, Drop returns without wait",
+                label: "null-handle close failure is terminal for Drop",
                 seed_abort: false,
                 seed_closed: false,
             },
@@ -3533,11 +3336,7 @@ mod tests {
                 let _ = tx.send(());
             });
             rx.recv_timeout(Duration::from_secs(5)).unwrap_or_else(|_| {
-                panic!(
-                    "{}: Drop did not return within 5s -- likely a wrong routing branch \
-                     leading to a deadlock on wait_closed_and_idle",
-                    case.label,
-                );
+                panic!("{}: Drop did not return within 5s", case.label,);
             });
         }
     }

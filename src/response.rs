@@ -37,6 +37,8 @@ pub struct Response {
     /// Without this, dropping the `Client` (and thus `ClientInner`) while a
     /// `Response` is still streaming would close the session handle, which
     /// invalidates the child request handle and causes `OPERATION_CANCELLED`.
+    /// Declared after `raw` so dropping `Response` closes the request handle
+    /// before dropping the last `Client` closes the session.
     _client: Client,
 }
 

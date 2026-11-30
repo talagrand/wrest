@@ -216,6 +216,54 @@ async fn streaming_chunks() {
     assert!(chunks >= 1, "should have received at least one chunk");
 }
 
+#[cfg(native_winhttp)]
+#[test]
+fn thread_local_client_drops_cleanly_at_process_exit() {
+    use std::{process::Stdio, time::Instant};
+
+    const CHILD_ENV: &str = "WREST_TEST_PROCESS_EXIT_CHILD";
+    if std::env::var_os(CHILD_ENV).is_some() {
+        thread_local! {
+            static CLIENT: Client = Client::builder().no_proxy().build().expect("client build");
+        }
+        CLIENT.with(|_| {});
+        std::process::exit(0);
+    }
+
+    let mut child = std::process::Command::new(std::env::current_exe().expect("test binary path"))
+        .arg("--exact")
+        .arg("thread_local_client_drops_cleanly_at_process_exit")
+        .arg("--nocapture")
+        .env(CHILD_ENV, "1")
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn process-exit child");
+
+    let start = Instant::now();
+    let status = loop {
+        if let Some(status) = child.try_wait().expect("poll process-exit child") {
+            break status;
+        }
+        if start.elapsed() >= Duration::from_secs(10) {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("process-exit child hung for more than 10s during WinHTTP/threadpool teardown");
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    };
+
+    let output = child
+        .wait_with_output()
+        .expect("collect process-exit child output");
+    assert!(
+        status.success(),
+        "process exit with live thread_local Client failed ({:?}): {}",
+        status.code(),
+        String::from_utf8_lossy(&output.stderr),
+    );
+}
+
 /// `error_for_status`: consuming check returns Err for 4xx/5xx, Ok for 2xx.
 /// Full status-code matrix is covered by `response::tests::error_for_status_table`.
 #[tokio::test]

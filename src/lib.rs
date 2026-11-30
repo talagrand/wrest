@@ -101,7 +101,8 @@ pub async fn get<U: IntoUrl>(url: U) -> crate::Result<Response> {
 #[cfg(all(windows, feature = "always-reqwest"))]
 use {
     base64 as _, fluent_uri as _, futures_channel as _, futures_executor as _, futures_util as _,
-    libc as _, mime as _, percent_encoding as _, scopeguard as _, windows_sys as _,
+    libc as _, mime as _, percent_encoding as _, scopeguard as _, windows_link as _,
+    windows_sys as _,
 };
 
 #[cfg(not(native_winhttp))]

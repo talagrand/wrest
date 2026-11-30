@@ -2,8 +2,12 @@
 
 use super::{check_win32_bool, last_win32_error, to_wide};
 use crate::Error;
+#[cfg(test)]
+use windows_sys::Win32::System::Threading::SetEvent;
 use windows_sys::Win32::{
-    Foundation::{CloseHandle, GetLastError, HANDLE, WAIT_FAILED, WAIT_OBJECT_0, WAIT_TIMEOUT},
+    Foundation::{
+        CloseHandle, ERROR_INVALID_HANDLE, GetLastError, HANDLE, WAIT_OBJECT_0, WAIT_TIMEOUT,
+    },
     Networking::WinHttp::*,
     System::Threading::{CreateEventW, WaitForSingleObject},
 };
@@ -39,76 +43,21 @@ pub(crate) fn winhttp_open_session(
 }
 
 /// `WinHttpCloseHandle`.
-pub(crate) fn close_winhttp_handle(handle: RawWinHttpHandle) -> bool {
+pub(crate) fn close_winhttp_handle(handle: RawWinHttpHandle) -> Result<(), u32> {
     // Guard: most WinHTTP functions, including `WinHttpCloseHandle`,
     // trigger a STATUS_ACCESS_VIOLATION when passed a null handle
     // instead of returning an error code.  Always check before calling.
     if handle.is_null() {
-        return false;
+        return Err(ERROR_INVALID_HANDLE);
+    }
+    if super::process_shutdown_in_progress() {
+        return Ok(());
     }
 
-    unsafe { WinHttpCloseHandle(handle) != 0 }
-}
-
-/// Session-wide notification that WinHTTP has returned from its last callback.
-///
-/// If teardown fails, retains the event so WinHTTP cannot signal a closed handle.
-pub(crate) struct WinHttpUnloadEvent {
-    handle: HANDLE,
-    safe_to_release: bool,
-}
-
-impl WinHttpUnloadEvent {
-    pub(crate) fn new(session: RawWinHttpHandle) -> Result<Self, Error> {
-        let handle = unsafe { CreateEventW(std::ptr::null(), 1, 0, std::ptr::null()) };
-        if handle.is_null() {
-            return Err(last_win32_error());
-        }
-        let mut event = Self {
-            handle,
-            safe_to_release: true,
-        };
-        winhttp_set_option_usize(session, WINHTTP_OPTION_UNLOAD_NOTIFY_EVENT, handle as usize)?;
-        event.safe_to_release = false;
-        Ok(event)
-    }
-
-    pub(crate) fn wait(&mut self, timeout_ms: u32) -> Result<(), Error> {
-        // WinHTTP, not callback code in this module, signals the event.
-        let result = unsafe { WaitForSingleObject(self.handle, timeout_ms) };
-        self.complete_wait(result)
-    }
-
-    fn complete_wait(&mut self, result: u32) -> Result<(), Error> {
-        match result {
-            WAIT_OBJECT_0 => {
-                self.safe_to_release = true;
-                Ok(())
-            }
-            WAIT_TIMEOUT => {
-                Err(Error::timeout("timed out waiting for WinHTTP unload notification"))
-            }
-            WAIT_FAILED => Err(last_win32_error()),
-            other => Err(Error::request(format!(
-                "unexpected WinHTTP unload notification wait result: {other}"
-            ))),
-        }
-    }
-}
-
-// SAFETY: the event is owned, and Windows permits its use on any thread.
-unsafe impl Send for WinHttpUnloadEvent {}
-unsafe impl Sync for WinHttpUnloadEvent {}
-
-impl Drop for WinHttpUnloadEvent {
-    fn drop(&mut self) {
-        if !self.safe_to_release {
-            warn!("WinHTTP callbacks may still be active; retaining the unload event");
-            return;
-        }
-        if unsafe { CloseHandle(self.handle) } == 0 {
-            warn!("Failed to close WinHTTP unload notification event");
-        }
+    if unsafe { WinHttpCloseHandle(handle) } != 0 {
+        Ok(())
+    } else {
+        Err(unsafe { GetLastError() })
     }
 }
 
@@ -204,6 +153,61 @@ pub(crate) fn winhttp_set_option_usize(
     value: usize,
 ) -> Result<(), Error> {
     winhttp_set_option(handle, option, &value)
+}
+
+/// `WinHttpSetOption` with a Win32 `HANDLE` value.
+pub(crate) fn winhttp_set_option_handle(
+    handle: RawWinHttpHandle,
+    option: u32,
+    value: HANDLE,
+) -> Result<(), Error> {
+    winhttp_set_option(handle, option, &value)
+}
+
+// ---------------------------------------------------------------------------
+// Win32 manual-reset events (used for WINHTTP_OPTION_UNLOAD_NOTIFY_EVENT)
+// ---------------------------------------------------------------------------
+
+/// Create an unsignaled manual-reset Win32 event.
+pub(crate) fn create_manual_reset_event() -> Result<HANDLE, Error> {
+    // Manual reset lets both the session-cleanup worker and test observers
+    // witness the one session-drained signal.
+    let handle = unsafe { CreateEventW(std::ptr::null(), 1, 0, std::ptr::null()) };
+    if !handle.is_null() {
+        Ok(handle)
+    } else {
+        Err(last_win32_error())
+    }
+}
+
+/// Block up to `timeout_ms` until `handle` is signaled.
+///
+/// Returns `Ok(())` on `WAIT_OBJECT_0`, `Err(WAIT_TIMEOUT)` on timeout, or
+/// `Err(GetLastError())` on failure.
+pub(crate) fn wait_for_event_bounded(handle: HANDLE, timeout_ms: u32) -> Result<(), u32> {
+    match unsafe { WaitForSingleObject(handle, timeout_ms) } {
+        WAIT_OBJECT_0 => Ok(()),
+        WAIT_TIMEOUT => Err(WAIT_TIMEOUT),
+        _ => Err(unsafe { GetLastError() }),
+    }
+}
+
+/// Close a Win32 event `HANDLE` if non-null.
+pub(crate) fn close_event_handle(handle: HANDLE) {
+    if !handle.is_null() {
+        unsafe {
+            CloseHandle(handle);
+        }
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn set_event(handle: HANDLE) -> Result<(), u32> {
+    if unsafe { SetEvent(handle) } != 0 {
+        Ok(())
+    } else {
+        Err(unsafe { GetLastError() })
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -614,65 +618,4 @@ pub(crate) fn winhttp_write_data(
     len: u32,
 ) -> Result<(), Error> {
     unsafe { check_win32_bool(WinHttpWriteData(handle, buf, len, std::ptr::null_mut())) }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn unload_event_releases_resources_after_successful_wait() {
-        let session =
-            winhttp_open_session("", WINHTTP_ACCESS_TYPE_NO_PROXY, None, WINHTTP_FLAG_ASYNC)
-                .unwrap();
-        let mut event = WinHttpUnloadEvent::new(session).unwrap();
-        assert!(!event.safe_to_release);
-        assert!(close_winhttp_handle(session));
-        event
-            .wait(5_000)
-            .expect("unload notification should arrive");
-        assert!(event.safe_to_release);
-    }
-
-    #[test]
-    fn unload_event_wait_times_out_and_can_complete_later() {
-        let session =
-            winhttp_open_session("", WINHTTP_ACCESS_TYPE_NO_PROXY, None, WINHTTP_FLAG_ASYNC)
-                .unwrap();
-        let mut event = WinHttpUnloadEvent::new(session).unwrap();
-
-        let error = event
-            .wait(10)
-            .expect_err("an open session should not signal unload");
-        assert!(error.is_timeout());
-        assert!(!event.safe_to_release);
-
-        assert!(close_winhttp_handle(session));
-        event
-            .wait(5_000)
-            .expect("unload notification should arrive after close");
-        assert!(event.safe_to_release);
-    }
-
-    #[test]
-    fn unload_event_retains_resources_when_teardown_is_incomplete() {
-        for result in [None, Some(WAIT_FAILED), Some(WAIT_TIMEOUT)] {
-            let session =
-                winhttp_open_session("", WINHTTP_ACCESS_TYPE_NO_PROXY, None, WINHTTP_FLAG_ASYNC)
-                    .unwrap();
-            let mut event = WinHttpUnloadEvent::new(session).unwrap();
-            let handle = event.handle;
-            if let Some(result) = result {
-                assert!(event.complete_wait(result).is_err());
-            }
-            assert!(!event.safe_to_release);
-            drop(event);
-
-            // Even after failed teardown, WinHTTP must still be able to signal
-            // the retained event. Release the intentionally leaked handle here.
-            assert!(close_winhttp_handle(session));
-            assert_eq!(unsafe { WaitForSingleObject(handle, 5_000) }, WAIT_OBJECT_0);
-            assert_ne!(unsafe { CloseHandle(handle) }, 0);
-        }
-    }
 }
