@@ -607,25 +607,22 @@ fn native_rejects_non_http_scheme_table() {
 #[test]
 fn native_unicode_domain_table() {
     let base = Url::parse("https://example.com/start").unwrap();
-    let cases = [
-        ("https://faß.de/path", "//faß.de/path", "xn--fa-hia.de"),
-        ("https://café.fr/path", "//café.fr/path", "xn--caf-dma.fr"),
-    ];
 
-    for (input, relative, expected_host) in cases {
-        match Url::parse(input) {
-            Ok(url) => {
-                assert_eq!(url.host_str(), Some(expected_host), "{input}");
-                assert_eq!(
-                    base.join(relative).unwrap().host_str(),
-                    Some(expected_host),
-                    "{relative}"
-                );
-            }
-            Err(error) => assert_eq!(error, wrest::ParseError::IdnaError, "{input}"),
-        }
-    }
+    let cafe = Url::parse("https://café.fr/path").unwrap();
+    assert_eq!(cafe.host_str(), Some("xn--caf-dma.fr"));
+    assert_eq!(base.join("//café.fr/path").unwrap().host_str(), Some("xn--caf-dma.fr"));
 
+    // Nontransitional UTS #46 (`icu.dll`, Windows 10 1903+) maps `faß.de` to
+    // `xn--fa-hia.de`; the pre-1903 Win32 `IdnToAscii` fallback maps it to `fass.de`.
+    let sharp_s = Url::parse("https://faß.de/path").unwrap();
+    assert!(
+        matches!(sharp_s.host_str(), Some("xn--fa-hia.de" | "fass.de")),
+        "unexpected host: {:?}",
+        sharp_s.host_str()
+    );
+    assert_eq!(base.join("//faß.de/path").unwrap().host_str(), sharp_s.host_str());
+
+    assert_eq!(Url::parse("https://café..fr/path").unwrap_err(), wrest::ParseError::IdnaError);
     assert_eq!(
         base.join("//%65xample.com/path").unwrap_err(),
         wrest::ParseError::InvalidDomainCharacter
