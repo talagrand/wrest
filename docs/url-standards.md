@@ -128,8 +128,8 @@ server-side software rather than WHATWG's additional browser recovery. For
 the conventional HTTP(S) forms shared by both models, component and request
 behavior align. Wrest preserves existing percent escapes in path, query, and
 fragment components and distinguishes empty query and fragment components from
-absent ones. Registered-name host escapes are decoded and checked against
-`fluent-uri`'s rules before Wrest rebuilds the URL.
+absent ones. Percent-encoded registered-name hosts are rejected rather than
+decoded.
 
 Unicode domains are converted lazily with system ICU. If ICU is unavailable,
 Unicode domain parsing returns `ParseError::IdnaError`. ASCII registered names

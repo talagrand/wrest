@@ -60,14 +60,17 @@ struct UrlTestCase {
 }
 
 #[derive(Clone, Copy)]
-#[expect(
-    dead_code,
-    reason = "each backend constructs only its applicable difference variants"
-)]
 enum KnownDifference {
     ParseFailure {
         input: &'static str,
     },
+    #[cfg_attr(
+        not(native_winhttp),
+        expect(
+            dead_code,
+            reason = "reqwest passthrough currently has only ParseFailure differences"
+        )
+    )]
     Hostname {
         input: &'static str,
         expected: &'static str,
@@ -313,9 +316,17 @@ fn assert_known_differences(entries: &[UrlTestEntry]) {
 fn known_differences() -> &'static [KnownDifference] {
     #[cfg(native_winhttp)]
     {
-        // WHATWG reinterprets these RFC registered names as legacy IPv4
-        // addresses. Wrest intentionally preserves the registered names.
+        // WHATWG reinterprets legacy numeric names as IPv4 and percent-decodes
+        // host escapes before UTS #46. Wrest preserves legacy numeric names as
+        // RFC registered names and rejects percent-encoded hosts so it does not
+        // connect to hosts WinHTTP rejects directly.
         &[
+            KnownDifference::ParseFailure {
+                input: "https://%e2%98%83",
+            },
+            KnownDifference::ParseFailure {
+                input: "https://a%C2%ADb/",
+            },
             KnownDifference::Hostname {
                 input: "http://192.0x00A80001",
                 expected: "192.0x00a80001",
@@ -595,13 +606,28 @@ fn native_rejects_non_http_scheme_table() {
 #[cfg(native_winhttp)]
 #[test]
 fn native_unicode_domain_table() {
-    let cases =
-        [("https://faß.de/path", "xn--fa-hia.de"), ("https://café.fr/path", "xn--caf-dma.fr")];
+    let base = Url::parse("https://example.com/start").unwrap();
+    let cases = [
+        ("https://faß.de/path", "//faß.de/path", "xn--fa-hia.de"),
+        ("https://café.fr/path", "//café.fr/path", "xn--caf-dma.fr"),
+    ];
 
-    for (input, expected_host) in cases {
+    for (input, relative, expected_host) in cases {
         match Url::parse(input) {
-            Ok(url) => assert_eq!(url.host_str(), Some(expected_host), "{input}"),
+            Ok(url) => {
+                assert_eq!(url.host_str(), Some(expected_host), "{input}");
+                assert_eq!(
+                    base.join(relative).unwrap().host_str(),
+                    Some(expected_host),
+                    "{relative}"
+                );
+            }
             Err(error) => assert_eq!(error, wrest::ParseError::IdnaError, "{input}"),
         }
     }
+
+    assert_eq!(
+        base.join("//%65xample.com/path").unwrap_err(),
+        wrest::ParseError::InvalidDomainCharacter
+    );
 }
