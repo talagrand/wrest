@@ -12,7 +12,7 @@
 //!
 //! * [`winhttp`] -- WinHTTP session, request, query, and I/O wrappers
 //! * [`encoding`] -- `MultiByteToWideChar` (NLS) and ICU charset decoding
-//! * [`idna`] -- UTS #46 domain processing through Windows system ICU
+//! * [`idna`] -- IDNA processing via ICU with NLS fallback
 
 mod encoding;
 mod idna;

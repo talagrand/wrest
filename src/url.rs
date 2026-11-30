@@ -3,8 +3,9 @@
 //! Provides a public [`Url`] type that matches a subset of
 //! [`url::Url`](https://docs.rs/url/latest/url/struct.Url.html)'s method
 //! signatures without embedding Unicode/IDNA tables. `fluent-uri` provides
-//! strict RFC 3986/3987 parsing and reference resolution; ICU
-//! provides UTS #46 conversion for non-ASCII domain names.
+//! strict RFC 3986/3987 parsing and reference resolution; ICU provides UTS #46
+//! conversion for non-ASCII domain names, with NLS (`IdnToAscii`) fallback when
+//! `icu.dll` is unavailable.
 //!
 //! Also provides [`IntoUrl`] (public trait) for eagerly validating URLs at
 //! request-build time, matching reqwest semantics.
@@ -16,7 +17,9 @@
 //!
 //! - **Scheme restriction:** the native WinHTTP transport supports only
 //!   `http` and `https`.
-//! - **Unicode domains:** require ICU, shipped in Windows 10 version 1903+.
+//! - **Unicode domains:** use nontransitional UTS #46 via system ICU
+//!   (`icu.dll`, Windows 10 version 1903+), with NLS (`IdnToAscii`, IDNA2003)
+//!   fallback on older Windows releases.
 //! - **Strict input:** malformed percent escapes and invalid RFC syntax are
 //!   rejected instead of repaired.
 //! - **Sanitized userinfo:** unlike `url::Url`, Wrest stores userinfo
@@ -146,7 +149,8 @@ impl std::error::Error for ParseError {}
 /// can switch between the two types with minimal code changes -- but without
 /// pulling in the `url` crate and its Unicode/IDNA tables.
 ///
-/// Backed by `fluent-uri` and Windows system ICU. Only `http` and `https` schemes are supported.
+/// Backed by `fluent-uri` and ICU with NLS fallback. Only `http` and `https`
+/// schemes are supported.
 #[derive(Clone, PartialEq, Eq, Hash)]
 pub struct Url {
     /// The serialized URL string.
@@ -503,7 +507,8 @@ impl Url {
     /// Parse an HTTP(S) URI or IRI.
     ///
     /// `fluent-uri` validates and separates the RFC components. Non-ASCII
-    /// registered names are converted with the UTS #46 APIs from system ICU.
+    /// registered names are converted with ICU UTS #46 (with NLS `IdnToAscii`
+    /// fallback when `icu.dll` is unavailable).
     pub(crate) fn parse_impl(url: &str) -> Result<Self, ParseError> {
         let parsed = fluent_uri::Iri::parse(url).map_err(map_fluent_error)?;
         let scheme = parsed.scheme().as_str().to_ascii_lowercase();
@@ -667,6 +672,13 @@ fn map_fluent_error(error: fluent_uri::ParseError) -> ParseError {
 }
 
 fn normalize_registered_name(host: &str) -> Result<String, ParseError> {
+    normalize_registered_name_with(host, abi::idna_to_ascii)
+}
+
+fn normalize_registered_name_with(
+    host: &str,
+    to_ascii: fn(&str) -> Result<String, abi::IdnaError>,
+) -> Result<String, ParseError> {
     if host
         .chars()
         .any(|ch| ch.is_ascii() && !RegName::TABLE.allows(ch))
@@ -677,7 +689,7 @@ fn normalize_registered_name(host: &str) -> Result<String, ParseError> {
         return Ok(host.to_ascii_lowercase());
     }
 
-    let ascii = abi::idna_to_ascii(host).map_err(|_| ParseError::IdnaError)?;
+    let ascii = to_ascii(host).map_err(|_| ParseError::IdnaError)?;
     if !ascii.chars().all(|ch| RegName::TABLE.allows(ch)) {
         return Err(ParseError::IdnaError);
     }
@@ -724,14 +736,33 @@ mod tests {
 
     #[test]
     fn unicode_domains_use_system_uts46() {
-        let result = Url::parse("https://faß.de/path");
-        if crate::abi::is_icu_idna_available() {
-            let url = result.unwrap();
-            assert_eq!(url.host_str(), Some("xn--fa-hia.de"));
-            assert_eq!(url.as_str(), "https://xn--fa-hia.de/path");
+        let url = Url::parse("https://faß.de/path").unwrap();
+        let expected_host = if crate::abi::is_icu_idna_available() {
+            "xn--fa-hia.de"
         } else {
-            assert_eq!(result.unwrap_err(), ParseError::IdnaError);
-        }
+            "fass.de"
+        };
+        assert_eq!(url.host_str(), Some(expected_host));
+        assert_eq!(url.as_str(), format!("https://{expected_host}/path"));
+
+        // Exercise the pre-1903 Win32 `IdnToAscii` path directly, including
+        // post-IDNA rejection of NFKC delimiter expansion (`℀` -> `a/c`).
+        assert_eq!(
+            normalize_registered_name_with("EXAMPLE.café.fr", abi::win32_idna_to_ascii).as_deref(),
+            Ok("example.xn--caf-dma.fr")
+        );
+        assert_eq!(
+            normalize_registered_name_with("faß.de", abi::win32_idna_to_ascii).as_deref(),
+            Ok("fass.de")
+        );
+        assert_eq!(
+            normalize_registered_name_with("\u{2100}.com", abi::win32_idna_to_ascii),
+            Err(ParseError::IdnaError)
+        );
+        assert_eq!(
+            normalize_registered_name_with("café..fr", abi::win32_idna_to_ascii),
+            Err(ParseError::IdnaError)
+        );
     }
 
     #[test]

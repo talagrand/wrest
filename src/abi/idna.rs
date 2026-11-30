@@ -1,9 +1,9 @@
-//! Lazy access to the UTS #46 IDNA APIs exported by Windows system ICU.
+//! IDNA conversion via ICU (`icu.dll`), with NLS fallback when `icu.dll` is unavailable.
 
 use std::sync::OnceLock;
 use windows_sys::{
     Win32::Globalization::{
-        U_BUFFER_OVERFLOW_ERROR, U_ZERO_ERROR, UErrorCode, UIDNA, UIDNA_CHECK_BIDI,
+        IdnToAscii, U_BUFFER_OVERFLOW_ERROR, U_ZERO_ERROR, UErrorCode, UIDNA, UIDNA_CHECK_BIDI,
         UIDNA_CHECK_CONTEXTJ, UIDNA_ERROR_DOMAIN_NAME_TOO_LONG, UIDNA_ERROR_HYPHEN_3_4,
         UIDNA_ERROR_LABEL_TOO_LONG, UIDNA_ERROR_LEADING_HYPHEN, UIDNA_ERROR_TRAILING_HYPHEN,
         UIDNA_NONTRANSITIONAL_TO_ASCII, UIDNAInfo,
@@ -60,10 +60,7 @@ struct IcuIdnaFunctions {
 static ICU_IDNA: OnceLock<Option<IcuIdnaFunctions>> = OnceLock::new();
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum IcuIdnaError {
-    Unavailable,
-    InvalidName,
-}
+pub(crate) struct IdnaError;
 
 #[cfg(test)]
 pub(crate) fn is_icu_idna_available() -> bool {
@@ -94,17 +91,27 @@ fn load_icu_idna() -> Option<IcuIdnaFunctions> {
     })
 }
 
-pub(crate) fn idna_to_ascii(name: &str) -> Result<String, IcuIdnaError> {
-    let functions = ICU_IDNA
-        .get_or_init(load_icu_idna)
-        .as_ref()
-        .ok_or(IcuIdnaError::Unavailable)?;
-    let length = i32::try_from(name.len()).map_err(|_| IcuIdnaError::InvalidName)?;
+pub(crate) fn idna_to_ascii(name: &str) -> Result<String, IdnaError> {
+    idna_to_ascii_with_icu(ICU_IDNA.get_or_init(load_icu_idna).as_ref(), name)
+}
+
+fn idna_to_ascii_with_icu(icu: Option<&IcuIdnaFunctions>, name: &str) -> Result<String, IdnaError> {
+    match icu {
+        Some(functions) => icu_idna_to_ascii(functions, name),
+        None => win32_idna_to_ascii(name),
+    }
+}
+
+fn icu_idna_to_ascii(functions: &IcuIdnaFunctions, name: &str) -> Result<String, IdnaError> {
+    if name.is_empty() || name.contains('\0') {
+        return Err(IdnaError);
+    }
+    let length = i32::try_from(name.len()).map_err(|_| IdnaError)?;
 
     let mut error_code = U_ZERO_ERROR;
     let idna = unsafe { (functions.open_uts46)(UTS46_OPTIONS, &mut error_code) };
     if error_code > U_ZERO_ERROR || idna.is_null() {
-        return Err(IcuIdnaError::InvalidName);
+        return Err(IdnaError);
     }
 
     let idna = scopeguard::guard(idna, |idna| unsafe {
@@ -123,14 +130,14 @@ pub(crate) fn idna_to_ascii(name: &str) -> Result<String, IcuIdnaError> {
             &mut error_code,
         )
     };
-    if required < 0
+    if required <= 0
         || (error_code > U_ZERO_ERROR && error_code != U_BUFFER_OVERFLOW_ERROR)
         || has_rejected_uts46_errors(&info)
     {
-        return Err(IcuIdnaError::InvalidName);
+        return Err(IdnaError);
     }
 
-    let capacity = usize::try_from(required).map_err(|_| IcuIdnaError::InvalidName)?;
+    let capacity = usize::try_from(required).map_err(|_| IdnaError)?;
     let mut output = vec![0u8; capacity];
     error_code = U_ZERO_ERROR;
     info = uidna_info();
@@ -146,10 +153,38 @@ pub(crate) fn idna_to_ascii(name: &str) -> Result<String, IcuIdnaError> {
         )
     };
     if error_code > U_ZERO_ERROR || has_rejected_uts46_errors(&info) || written != required {
-        return Err(IcuIdnaError::InvalidName);
+        return Err(IdnaError);
     }
 
-    String::from_utf8(output).map_err(|_| IcuIdnaError::InvalidName)
+    String::from_utf8(output).map_err(|_| IdnaError)
+}
+
+/// NLS `IdnToAscii` fallback when `icu.dll` is unavailable.
+pub(crate) fn win32_idna_to_ascii(name: &str) -> Result<String, IdnaError> {
+    if name.is_empty() || name.contains('\0') {
+        return Err(IdnaError);
+    }
+    let wide: Vec<u16> = name.encode_utf16().collect();
+    let wide_len = i32::try_from(wide.len()).map_err(|_| IdnaError)?;
+
+    // `dwFlags = 0` matches WinHTTP (keeps non-STD3 ASCII such as leading `-` or `_`).
+    let required = unsafe { IdnToAscii(0, wide.as_ptr(), wide_len, std::ptr::null_mut(), 0) };
+    let Ok(capacity) = usize::try_from(required) else {
+        return Err(IdnaError);
+    };
+    if capacity == 0 {
+        return Err(IdnaError);
+    }
+
+    let mut output = vec![0u16; capacity];
+    let written = unsafe { IdnToAscii(0, wide.as_ptr(), wide_len, output.as_mut_ptr(), required) };
+    if written != required {
+        return Err(IdnaError);
+    }
+
+    let mut ascii = String::from_utf16(&output).map_err(|_| IdnaError)?;
+    ascii.make_ascii_lowercase();
+    Ok(ascii)
 }
 
 #[cfg(test)]
@@ -163,21 +198,43 @@ mod tests {
 
     #[test]
     fn uts46_name_to_ascii_table() {
-        if ICU_IDNA.get_or_init(load_icu_idna).is_some() {
+        if let Some(functions) = ICU_IDNA.get_or_init(load_icu_idna).as_ref() {
             let cases = [
                 ("faß.de", Ok("xn--fa-hia.de")),
                 ("café.fr", Ok("xn--caf-dma.fr")),
+                ("EXAMPLE.café.fr", Ok("example.xn--caf-dma.fr")),
                 ("-é.fr", Ok("xn----bga.fr")),
                 ("faß.de.", Ok("xn--fa-hia.de.")),
-                ("café..fr", Err(IcuIdnaError::InvalidName)),
+                ("café..fr", Err(IdnaError)),
+                ("", Err(IdnaError)),
+                ("café.fr\0", Err(IdnaError)),
             ];
             for (input, expected) in cases {
-                let actual = idna_to_ascii(input);
-                match expected {
-                    Ok(expected) => assert_eq!(actual.as_deref(), Ok(expected), "{input}"),
-                    Err(expected) => assert_eq!(actual.unwrap_err(), expected, "{input}"),
-                }
+                let actual = idna_to_ascii_with_icu(Some(functions), input);
+                assert_eq!(actual.as_deref().map_err(|&err| err), expected, "{input:?}");
             }
+        }
+    }
+
+    #[test]
+    fn win32_idna_fallback_table() {
+        let cases = [
+            ("faß.de", Ok("fass.de")),
+            ("café.fr", Ok("xn--caf-dma.fr")),
+            ("EXAMPLE.café.fr", Ok("example.xn--caf-dma.fr")),
+            ("☃.com", Ok("xn--n3h.com")),
+            ("-é.fr", Ok("xn----bga.fr")),
+            ("faß.de.", Ok("fass.de.")),
+            ("café\u{3002}fr", Ok("xn--caf-dma.fr")),
+            ("EXAMPLE.COM", Ok("example.com")),
+            ("café..fr", Err(IdnaError)),
+            (".café.fr", Err(IdnaError)),
+            ("", Err(IdnaError)),
+            ("café.fr\0", Err(IdnaError)),
+        ];
+        for (input, expected) in cases {
+            let actual = idna_to_ascii_with_icu(None, input);
+            assert_eq!(actual.as_deref().map_err(|&err| err), expected, "{input:?}");
         }
     }
 }
