@@ -2,14 +2,17 @@
 
 use super::{check_win32_bool, last_win32_error, to_wide};
 use crate::Error;
-#[cfg(test)]
-use windows_sys::Win32::System::Threading::SetEvent;
 use windows_sys::Win32::{
     Foundation::{
         CloseHandle, ERROR_INVALID_HANDLE, GetLastError, HANDLE, WAIT_OBJECT_0, WAIT_TIMEOUT,
     },
     Networking::WinHttp::*,
     System::Threading::{CreateEventW, WaitForSingleObject},
+};
+#[cfg(test)]
+use windows_sys::Win32::{
+    Foundation::{DUPLICATE_SAME_ACCESS, DuplicateHandle},
+    System::Threading::{GetCurrentProcess, SetEvent},
 };
 
 /// Raw handle type used by WinHTTP (`*mut c_void`).
@@ -198,6 +201,30 @@ pub(crate) fn close_event_handle(handle: HANDLE) {
         unsafe {
             CloseHandle(handle);
         }
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn duplicate_event_handle(handle: HANDLE) -> Result<HANDLE, u32> {
+    let process = unsafe { GetCurrentProcess() };
+    let mut duplicate = std::ptr::null_mut();
+    let ok = unsafe {
+        DuplicateHandle(process, handle, process, &mut duplicate, 0, 0, DUPLICATE_SAME_ACCESS)
+    };
+    if ok != 0 {
+        Ok(duplicate)
+    } else {
+        Err(unsafe { GetLastError() })
+    }
+}
+
+/// Wait up to `timeout_ms` for `handle`: `Ok(true)` if signaled, `Ok(false)` on timeout.
+#[cfg(test)]
+pub(crate) fn wait_for_event(handle: HANDLE, timeout_ms: u32) -> Result<bool, u32> {
+    match wait_for_event_bounded(handle, timeout_ms) {
+        Ok(()) => Ok(true),
+        Err(WAIT_TIMEOUT) => Ok(false),
+        Err(err) => Err(err),
     }
 }
 

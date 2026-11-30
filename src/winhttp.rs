@@ -674,11 +674,23 @@ pub(crate) struct SessionConfig {
 /// for process lifetime while releasing the threadpool worker thread.
 const SESSION_UNLOAD_WAIT_TIMEOUT_MS: u32 = 30_000;
 
+#[cfg(test)]
+const TEST_UNLOAD_WAIT_TIMEOUT_MS: u32 = 10_000;
+
+#[cfg(test)]
+#[derive(Debug, PartialEq, Eq)]
+enum ShutdownProgress {
+    SessionClosed,
+    Finished(Result<(), u32>),
+}
+
 /// An open WinHTTP session with callback and unload-drain state installed.
 pub(crate) struct WinHttpSession {
     pub handle: WinHttpHandle,
     unload_event: RegisteredUnloadEvent,
     pub verbose: bool,
+    #[cfg(test)]
+    shutdown_observer: Option<std::sync::mpsc::Sender<ShutdownProgress>>,
 }
 
 /// Manual-reset event registered with `WINHTTP_OPTION_UNLOAD_NOTIFY_EVENT`.
@@ -715,6 +727,33 @@ impl RegisteredUnloadEvent {
         abi::close_event_handle(raw);
         Ok(())
     }
+
+    #[cfg(test)]
+    fn try_clone(&self) -> Result<TestUnloadEvent, u32> {
+        let dup = abi::duplicate_event_handle(self.0.as_mut_ptr())?;
+        Ok(TestUnloadEvent(SendPtr(dup as usize)))
+    }
+}
+
+#[cfg(test)]
+struct TestUnloadEvent(SendPtr);
+
+#[cfg(test)]
+impl TestUnloadEvent {
+    fn as_raw(&self) -> *mut core::ffi::c_void {
+        self.0.as_mut_ptr()
+    }
+
+    fn wait(&self) -> Result<(), u32> {
+        abi::wait_for_event_bounded(self.as_raw(), TEST_UNLOAD_WAIT_TIMEOUT_MS)
+    }
+}
+
+#[cfg(test)]
+impl Drop for TestUnloadEvent {
+    fn drop(&mut self) {
+        abi::close_event_handle(self.0.as_mut_ptr());
+    }
 }
 
 /// Resources handed to the background session-shutdown work item.
@@ -725,15 +764,29 @@ impl RegisteredUnloadEvent {
 struct SessionCloseContext {
     handle: SendPtr,
     unload_event: RegisteredUnloadEvent,
+    #[cfg(test)]
+    observer: Option<std::sync::mpsc::Sender<ShutdownProgress>>,
 }
 
 fn close_session_and_wait(context: SessionCloseContext) -> Result<(), u32> {
     let SessionCloseContext {
         handle,
         unload_event,
+        #[cfg(test)]
+        observer,
     } = context;
-    abi::close_winhttp_handle(handle.as_mut_ptr())?;
-    unload_event.wait()
+    let result = abi::close_winhttp_handle(handle.as_mut_ptr()).and_then(|()| {
+        #[cfg(test)]
+        if let Some(tx) = &observer {
+            let _ = tx.send(ShutdownProgress::SessionClosed);
+        }
+        unload_event.wait()
+    });
+    #[cfg(test)]
+    if let Some(tx) = observer {
+        let _ = tx.send(ShutdownProgress::Finished(result));
+    }
+    result
 }
 
 impl Drop for WinHttpSession {
@@ -741,6 +794,8 @@ impl Drop for WinHttpSession {
         let context = SessionCloseContext {
             handle: self.handle.take_raw(),
             unload_event: self.unload_event.take(),
+            #[cfg(test)]
+            observer: self.shutdown_observer.take(),
         };
         if abi::process_shutdown_in_progress() {
             // Worker threads are already terminated during process exit; leave
@@ -784,6 +839,8 @@ impl WinHttpSession {
             handle: session_handle,
             unload_event,
             verbose: config.verbose,
+            #[cfg(test)]
+            shutdown_observer: None,
         };
 
         // Install the status callback on the session (inherited by all children).
@@ -1846,12 +1903,149 @@ mod tests {
     // -- Session-level config variants (proxy / redirect policy) --
 
     #[test]
+    fn session_drop_waits_for_handle_closing_callback_to_return() {
+        struct HeldCallback {
+            request_context: usize,
+            entered: mpsc::Sender<()>,
+            release: Mutex<mpsc::Receiver<()>>,
+        }
+
+        unsafe extern "system" fn held_callback(
+            handle: *mut core::ffi::c_void,
+            context: usize,
+            status: u32,
+            info: *mut core::ffi::c_void,
+            info_len: u32,
+        ) {
+            if context == 0 {
+                return;
+            }
+            if status == WINHTTP_CALLBACK_STATUS_HANDLE_CLOSING {
+                // SAFETY: HANDLE_CLOSING owns WinHTTP's retained context reference.
+                let held = unsafe { CallbackContext::<HeldCallback>::take_arc_from_raw(context) };
+                unsafe {
+                    winhttp_callback(handle, held.request_context, status, info, info_len);
+                }
+                let _ = held.entered.send(());
+                // Keep executing callback code after request-level bookkeeping
+                // has completed. Dropping the sender also releases us on failure.
+                let _ = lock_or_clear(&held.release).recv_timeout(Duration::from_secs(10));
+                return;
+            }
+
+            // SAFETY: WinHTTP guarantees HANDLE_CLOSING cannot overlap another
+            // callback for this handle, so the retained reference remains live.
+            let held = unsafe { CallbackContext::<HeldCallback>::borrow_raw(context) };
+            unsafe {
+                winhttp_callback(handle, held.request_context, status, info, info_len);
+            }
+        }
+
+        let mut session = WinHttpSession::open(&SessionConfig {
+            user_agent: String::new(),
+            connect_timeout_ms: 10_000,
+            send_timeout_ms: 0,
+            read_timeout_ms: 0,
+            verbose: false,
+            max_connections_per_host: None,
+            proxy: ProxyAction::Direct,
+            redirect_policy: None,
+            http1_only: false,
+        })
+        .expect("session should open");
+        let completion = session
+            .unload_event
+            .try_clone()
+            .expect("event duplication should succeed");
+        let (shutdown_tx, shutdown_rx) = mpsc::channel();
+        session.shutdown_observer = Some(shutdown_tx);
+        let connection = WinHttpHandle(
+            abi::winhttp_connect(session.handle.0, "localhost", 80)
+                .expect("connection should open"),
+        );
+        let request = WinHttpHandle(
+            abi::winhttp_open_request(connection.0, "GET", "/", false)
+                .expect("request should open"),
+        );
+        let state = Arc::new(RequestState::new_test());
+        let request_context = CallbackContext::new(&state);
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let held = Arc::new(HeldCallback {
+            request_context: request_context.as_raw(),
+            entered: entered_tx,
+            release: Mutex::new(release_rx),
+        });
+        let context = CallbackContext::new(&held);
+        abi::winhttp_set_status_callback(
+            request.0,
+            Some(held_callback),
+            WINHTTP_CALLBACK_FLAG_ALL_NOTIFICATIONS,
+        )
+        .expect("callback should install");
+        abi::winhttp_set_option_usize(request.0, WINHTTP_OPTION_CONTEXT_VALUE, context.as_raw())
+            .expect("context should install");
+        let _ = context.into_raw();
+        let _ = request_context.into_raw();
+        // Close `connection` immediately (matching `execute_request`) so an
+        // open connection handle cannot independently delay session unload
+        // while `drop(request)` is held inside `HANDLE_CLOSING`.
+        drop(connection);
+        let close_worker = std::thread::spawn(move || {
+            drop(request);
+        });
+
+        entered_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("final callback should run");
+        assert_eq!(
+            *state.lock_close_phase(),
+            RequestClosePhase::Closed,
+            "request bookkeeping should already be complete"
+        );
+
+        drop(session);
+
+        assert_eq!(
+            shutdown_rx.recv_timeout(Duration::from_secs(5)),
+            Ok(ShutdownProgress::SessionClosed),
+            "deferred cleanup worker should close session handle and block on unload event"
+        );
+        assert_eq!(
+            abi::wait_for_event(completion.as_raw(), 100),
+            Ok(false),
+            "unload notification must not fire while the final callback is executing"
+        );
+        assert_eq!(
+            shutdown_rx.try_recv(),
+            Err(mpsc::TryRecvError::Empty),
+            "deferred cleanup worker must still be waiting while callback is executing"
+        );
+
+        release_tx
+            .send(())
+            .expect("callback should still be waiting");
+        completion
+            .wait()
+            .expect("deferred session shutdown should complete");
+        assert_eq!(
+            shutdown_rx.recv_timeout(Duration::from_secs(5)),
+            Ok(ShutdownProgress::Finished(Ok(()))),
+            "deferred cleanup worker should finish cleanly after callback returns"
+        );
+        close_worker
+            .join()
+            .expect("request close worker should succeed");
+    }
+
+    #[test]
     fn unload_event_retained_on_incomplete_teardown() {
         // 1. Session-close failure leaves the registered event open.
         let raw_event = abi::create_manual_reset_event().expect("event creation should succeed");
         let context = SessionCloseContext {
             handle: SendPtr(0),
             unload_event: RegisteredUnloadEvent(SendPtr(raw_event as usize)),
+            observer: None,
         };
         assert_eq!(
             close_session_and_wait(context),
