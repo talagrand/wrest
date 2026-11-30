@@ -50,7 +50,7 @@ use fluent_uri::pct_enc::{Encoder, encoder::RegName};
 /// | `InvalidPort`                      | Yes |
 /// | `InvalidIpv4Address`               | No  |
 /// | `InvalidIpv6Address`               | Yes |
-/// | `InvalidDomainCharacter`           | Yes (decoded host is not a valid RFC registered name) |
+/// | `InvalidDomainCharacter`           | Yes (percent-encoded registered-name host) |
 /// | `RelativeUrlWithoutBase`           | Yes (`http::Uri` conversion) |
 /// | `RelativeUrlWithCannotBeABaseBase` | No  |
 /// | `SetHostOnCannotBeABaseUrl`        | No  |
@@ -667,30 +667,21 @@ fn map_fluent_error(error: fluent_uri::ParseError) -> ParseError {
 }
 
 fn normalize_registered_name(host: &str) -> Result<String, ParseError> {
-    let decoded = percent_decode(host)?;
-    if decoded
+    if host
         .chars()
         .any(|ch| ch.is_ascii() && !RegName::TABLE.allows(ch))
     {
         return Err(ParseError::InvalidDomainCharacter);
     }
-    if decoded.is_ascii() {
-        return Ok(decoded.to_ascii_lowercase());
+    if host.is_ascii() {
+        return Ok(host.to_ascii_lowercase());
     }
 
-    let ascii = abi::idna_to_ascii(&decoded).map_err(|_| ParseError::IdnaError)?;
+    let ascii = abi::idna_to_ascii(host).map_err(|_| ParseError::IdnaError)?;
     if !ascii.chars().all(|ch| RegName::TABLE.allows(ch)) {
         return Err(ParseError::IdnaError);
     }
     Ok(ascii)
-}
-
-/// Percent-decode a UTF-8 string (e.g. `%40` to `@`).
-fn percent_decode(input: &str) -> Result<String, ParseError> {
-    percent_encoding::percent_decode_str(input)
-        .decode_utf8()
-        .map(std::borrow::Cow::into_owned)
-        .map_err(|_| ParseError::InvalidUrl)
 }
 
 // ---------------------------------------------------------------------------
@@ -717,10 +708,13 @@ mod tests {
     use super::*;
 
     #[test]
-    fn percent_decode_matches_url_userinfo_expectations() {
-        assert_eq!(percent_decode("alice%40example.com").unwrap(), "alice@example.com");
-        assert_eq!(percent_decode("literal%ZZpercent").unwrap(), "literal%ZZpercent");
-        assert_eq!(percent_decode("%FF").unwrap_err(), ParseError::InvalidUrl);
+    fn take_decoded_userinfo_decodes_raw_octets() {
+        let mut ascii = Url::parse("https://alice%40example.com:p%3Ass@example.com").unwrap();
+        assert_eq!(
+            ascii.take_decoded_userinfo(),
+            Some((b"alice@example.com".to_vec(), Some(b"p:ss".to_vec())))
+        );
+
         let mut url = Url::parse("https://%FF@example.com").unwrap();
         assert_eq!(url.username(), "%FF");
         assert_eq!(url.take_decoded_userinfo(), Some((vec![0xFF], None)));
@@ -741,17 +735,17 @@ mod tests {
     }
 
     #[test]
-    fn encoded_and_ascii_registered_names_do_not_require_icu() {
-        let valid = [
-            ("https://%65xample.com/", "example.com"),
-            ("https://%2Dfoo.com/", "-foo.com"),
-            ("https://xn--/", "xn--"),
-        ];
+    fn ascii_registered_names_do_not_require_icu_and_percent_escapes_are_rejected() {
+        let valid = [("https://-foo.com/", "-foo.com"), ("https://xn--/", "xn--")];
         for (input, expected_host) in valid {
             assert_eq!(Url::parse(input).unwrap().host_str(), Some(expected_host), "{input}");
         }
 
         let invalid = [
+            "https://%65xample.com/",
+            "https://%2Dfoo.com/",
+            "https://%C3%A9.com/",
+            "https://%31%32%37.0.0.1/",
             "https://example%2Fattacker.com/",
             "https://exa%22mple.com/",
             "https://exa%60mple.com/",
@@ -1401,6 +1395,12 @@ mod tests {
             ParseError::InvalidUrl,
             "invalid URL",
             "invalid percent encoding in userinfo",
+        ),
+        (
+            "https://%65xample.com/path",
+            ParseError::InvalidDomainCharacter,
+            "invalid domain character",
+            "percent-encoded host rejected",
         ),
     ];
 
