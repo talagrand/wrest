@@ -7,9 +7,13 @@
 //!
 //! # DLL-unload safety
 //!
-//! * [`ThreadpoolTimer`] is an owned handle; `Drop` performs the full Win32
-//!   drain (`SetThreadpoolTimer(_, NULL, 0, 0)` ->
-//!   `WaitForThreadpoolTimerCallbacks(_, TRUE)` -> `CloseThreadpoolTimer(_)`).
+//! * [`ThreadpoolTimer`] associates the current DLL with its callback
+//!   environment (`SetThreadpoolCallbackLibrary` / `RaceDll`), keeping the
+//!   module loaded until every started timer callback returns (even if the
+//!   callback disassociates early).  `Drop` performs the full Win32 drain:
+//!   1. `SetThreadpoolTimer(_, NULL, 0, 0)` -- stop scheduling new callbacks
+//!   2. `WaitForThreadpoolTimerCallbacks(_, TRUE)` -- cancel + wait
+//!   3. `CloseThreadpoolTimer(_)` -- release the object
 //! * [`defer_cleanup`] acquires a counted `HMODULE` reference *before*
 //!   `SubmitThreadpoolWork` so a host `FreeLibrary` between submission and
 //!   callback start cannot unload the DLL or skip the queued work item, marks
@@ -24,13 +28,14 @@ use windows_sys::Win32::{
     System::{
         LibraryLoader::{
             GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, GET_MODULE_HANDLE_EX_FLAG_PIN,
-            GetModuleHandleExW,
+            GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, GetModuleHandleExW,
         },
         Threading::{
             CallbackMayRunLong, CloseThreadpoolTimer, CloseThreadpoolWork, CreateThreadpoolTimer,
             CreateThreadpoolWork, FreeLibraryWhenCallbackReturns, PTP_CALLBACK_INSTANCE, PTP_TIMER,
             PTP_TIMER_CALLBACK, PTP_WORK, PTP_WORK_CALLBACK, SetThreadpoolTimer,
-            SubmitThreadpoolWork, WaitForThreadpoolTimerCallbacks,
+            SubmitThreadpoolWork, TP_CALLBACK_ENVIRON_V3, TP_CALLBACK_PRIORITY_NORMAL,
+            WaitForThreadpoolTimerCallbacks,
         },
     },
 };
@@ -49,6 +54,27 @@ fn get_module_handle_from_address(module_address: *const u16, flags: u32) -> Res
     } else {
         Ok(module)
     }
+}
+
+fn callback_library_environment_for_address(
+    module_address: *const u16,
+) -> Result<TP_CALLBACK_ENVIRON_V3, u32> {
+    // SAFETY: `TP_CALLBACK_ENVIRON_V3` is a plain C struct whose zeroed state
+    // matches `InitializeThreadpoolEnvironment` once `Version`,
+    // `CallbackPriority`, and `Size` are set (`Default` was not implemented in
+    // `windows-sys` 0.59).
+    let mut environment: TP_CALLBACK_ENVIRON_V3 = unsafe { core::mem::zeroed() };
+    environment.Version = 3;
+    environment.CallbackPriority = TP_CALLBACK_PRIORITY_NORMAL;
+    environment.Size = crate::abi::dword_size_of::<TP_CALLBACK_ENVIRON_V3>();
+    // Equivalent to `SetThreadpoolCallbackLibrary` (a `WinBase.h` inline not
+    // emitted by `windows-sys`), using `UNCHANGED_REFCOUNT` to pass this DLL's
+    // `HMODULE` (like `DllMain`'s `hinstDLL`) without leaking a counted handle.
+    environment.RaceDll = get_module_handle_from_address(
+        module_address,
+        GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+    )?;
+    Ok(environment)
 }
 
 fn pin_module_at_address(module_address: *const u16) -> Result<(), u32> {
@@ -269,16 +295,42 @@ impl ThreadpoolTimer {
     ///
     /// # Safety
     ///
-    /// `callback` must be a valid `PTP_TIMER_CALLBACK`.  `context` must
-    /// stay dereferenceable until this `ThreadpoolTimer` is dropped;
-    /// `Drop` waits for the last callback to return before releasing
-    /// the handle.
+    /// `callback` must be a valid `PTP_TIMER_CALLBACK`. `context` must stay
+    /// valid until any started callback has either disassociated or returned.
+    /// If the callback calls `DisassociateCurrentThreadFromCallback`, it must
+    /// clone any state it still needs beforehand.
     pub(crate) unsafe fn new(
         callback: PTP_TIMER_CALLBACK,
         context: *mut core::ffi::c_void,
     ) -> Option<Self> {
+        // SAFETY: caller upholds `callback` / `context` validity, and
+        // `get_module_handle_from_address` points inside this module.
+        unsafe {
+            Self::new_for_address(
+                get_module_handle_from_address as *const () as *const u16,
+                callback,
+                context,
+            )
+        }
+    }
+
+    unsafe fn new_for_address(
+        module_address: *const u16,
+        callback: PTP_TIMER_CALLBACK,
+        context: *mut core::ffi::c_void,
+    ) -> Option<Self> {
+        if crate::abi::process_shutdown_in_progress() {
+            return None;
+        }
+        let environment = match callback_library_environment_for_address(module_address) {
+            Ok(environment) => environment,
+            Err(_error) => {
+                warn!(win32_error = _error, "failed to create timer callback-library environment");
+                return None;
+            }
+        };
         // SAFETY: caller upholds `callback` / `context` validity.
-        let h = unsafe { CreateThreadpoolTimer(callback, context, std::ptr::null()) };
+        let h = unsafe { CreateThreadpoolTimer(callback, context, &environment) };
         if h == 0 as PTP_TIMER {
             None
         } else {
@@ -317,24 +369,19 @@ impl ThreadpoolTimer {
             }
         }
     }
-
-    /// Raw `PTP_TIMER` handle for diagnostics only.  Do **not** close.
-    #[cfg(debug_assertions)]
-    pub(crate) fn as_raw(&self) -> PTP_TIMER {
-        self.handle
-    }
 }
 
 impl Drop for ThreadpoolTimer {
     fn drop(&mut self) {
-        // DLL-safe teardown: stop scheduling, drain in-flight, close.
-        // Must not run from inside this timer's own callback (the wait
-        // would deadlock); a `debug_assert!` in `crate::timer::Delay`
-        // enforces this at the only construction site.
+        if crate::abi::process_shutdown_in_progress() {
+            return;
+        }
+        // Stop scheduling new callbacks and wait for any started callback to
+        // return (or disassociate after cloning its state).
         self.set_relative(None);
-        // SAFETY: handle owned exclusively (no Clone/Copy); scheduling
-        // stopped above; wait blocks until any in-flight callback
-        // returns; close releases the object.
+        // SAFETY: `self.handle` is owned exclusively and disarmed above.
+        // The callback-library environment keeps this module loaded until any
+        // disassociated callback finishes returning.
         unsafe {
             WaitForThreadpoolTimerCallbacks(self.handle, 1);
             CloseThreadpoolTimer(self.handle);
@@ -345,7 +392,7 @@ impl Drop for ThreadpoolTimer {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::util::lock_or_clear;
+    use crate::{callback::CallbackContext, util::lock_or_clear};
     use std::{
         sync::{
             Mutex,
@@ -356,9 +403,9 @@ mod tests {
     };
     use windows_sys::Win32::{
         Foundation::{ERROR_INVALID_HANDLE, FreeLibrary},
-        System::LibraryLoader::{
-            GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, GetModuleHandleW,
-            LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW,
+        System::{
+            LibraryLoader::{GetModuleHandleW, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW},
+            Threading::DisassociateCurrentThreadFromCallback,
         },
     };
 
@@ -535,5 +582,83 @@ mod tests {
 
         assert_failure_pins_module("cleanup error", || Err(ERROR_INVALID_HANDLE));
         assert_failure_pins_module("cleanup panic", || std::panic::panic_any(PanickingDropPayload));
+    }
+
+    #[test]
+    fn threadpool_timer_retains_module_across_disassociated_callback_and_releases_on_return() {
+        struct HeldTimer {
+            disassociated: mpsc::Sender<()>,
+            release: Mutex<mpsc::Receiver<()>>,
+        }
+
+        unsafe extern "system" fn held_timer_callback(
+            instance: PTP_CALLBACK_INSTANCE,
+            context: *mut core::ffi::c_void,
+            _timer: PTP_TIMER,
+        ) {
+            if context.is_null() {
+                return;
+            }
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let held =
+                    unsafe { CallbackContext::<HeldTimer>::clone_arc_from_raw(context as usize) };
+                if instance != 0 {
+                    unsafe { DisassociateCurrentThreadFromCallback(instance) };
+                }
+                let _ = held.disassociated.send(());
+                let _ = lock_or_clear(&held.release).recv_timeout(Duration::from_secs(5));
+            }));
+        }
+
+        let _serial = lock_or_clear(&DLL_TEST_LOCK);
+        let (name, dll) = load_fresh_system_dll();
+        let (disassociated_tx, disassociated_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let held = std::sync::Arc::new(HeldTimer {
+            disassociated: disassociated_tx,
+            release: Mutex::new(release_rx),
+        });
+        let ctx = CallbackContext::new(&held);
+
+        let timer = unsafe {
+            ThreadpoolTimer::new_for_address(
+                dll as *const u16,
+                Some(held_timer_callback),
+                ctx.as_raw() as *mut core::ffi::c_void,
+            )
+        }
+        .expect("ThreadpoolTimer::new_for_address should succeed");
+        timer.set_relative(Some(Duration::from_millis(1)));
+
+        disassociated_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("timer callback should fire and disassociate");
+
+        // Dropping `timer` must return promptly even though `held_timer_callback`
+        // is still blocked on `release_rx`.
+        let (dropped_tx, dropped_rx) = mpsc::channel();
+        let drop_worker = std::thread::spawn(move || {
+            drop(timer);
+            drop(ctx);
+            let _ = dropped_tx.send(());
+        });
+        dropped_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("ThreadpoolTimer::drop must not block on a disassociated callback");
+        drop_worker.join().expect("drop worker should succeed");
+
+        // Drop the caller's `LoadLibraryExW` reference while the disassociated
+        // callback is still executing.
+        assert_ne!(unsafe { FreeLibrary(dll) }, 0, "FreeLibrary should succeed");
+        assert_eq!(
+            unsafe { GetModuleHandleW(name.as_ptr()) },
+            dll,
+            "SetThreadpoolCallbackLibrary must keep module mapped until disassociated callback returns"
+        );
+
+        release_tx
+            .send(())
+            .expect("disassociated callback should still be waiting");
+        wait_for_module_unload(&name);
     }
 }

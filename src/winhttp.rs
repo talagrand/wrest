@@ -1699,6 +1699,7 @@ impl From<SignalCancelled> for Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::callback::test_support::InlinePoller;
     use std::{
         sync::mpsc,
         task::{Context, Poll, Waker},
@@ -2885,6 +2886,62 @@ mod tests {
         // HANDLE_CLOSING consumed the retained reference.
         assert_eq!(Arc::strong_count(&state), 1, "ref count after HANDLE_CLOSING");
         assert_eq!(*state.lock_close_phase(), RequestClosePhase::Closed);
+    }
+
+    #[test]
+    fn inline_polling_waker_can_drop_requests_from_callback() {
+        fn drive_inline_drop(
+            label: &'static str,
+            setup: impl FnOnce(Arc<RequestState>) -> WinHttpRequestHandle + Send + 'static,
+        ) {
+            let (tx, rx) = mpsc::sync_channel(1);
+            std::thread::spawn(move || {
+                let callback_state = Arc::new(RequestState::new_test());
+                let callback_ctx = CallbackContext::new(&callback_state);
+                let listener = callback_state.signal.listen();
+                let target = setup(Arc::clone(&callback_state));
+                let target_state = Arc::clone(&target.state);
+                let (poller, _completion) = InlinePoller::new(async move {
+                    let _ = listener.await;
+                    drop(target);
+                });
+
+                InlinePoller::poll(&poller);
+                assert!(!poller.is_complete(), "{label}: poller completed before signal");
+
+                unsafe {
+                    winhttp_callback(
+                        std::ptr::null_mut(),
+                        callback_ctx.as_raw(),
+                        WINHTTP_CALLBACK_STATUS_SENDREQUEST_COMPLETE,
+                        std::ptr::null_mut(),
+                        0,
+                    );
+                }
+
+                assert!(poller.is_complete(), "{label}: poller should complete on signal");
+                assert_eq!(*target_state.lock_close_phase(), RequestClosePhase::Closing, "{label}");
+                target_state.mark_final_callback_seen();
+                let _ = tx.send(());
+            });
+
+            rx.recv_timeout(Duration::from_secs(5))
+                .unwrap_or_else(|_| panic!("{label}: inline request drop blocked callback"));
+        }
+
+        drive_inline_drop("self-drop from own callback", |callback_state| WinHttpRequestHandle {
+            handle: std::ptr::null_mut(),
+            state: callback_state,
+        });
+
+        drive_inline_drop("peer-request drop while closing", |_callback_state| {
+            let peer_state = Arc::new(RequestState::new_test());
+            peer_state.request_close_with(|| Ok(()));
+            WinHttpRequestHandle {
+                handle: std::ptr::null_mut(),
+                state: peer_state,
+            }
+        });
     }
 
     // ---- cross-origin redirect header stripping ----

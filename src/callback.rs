@@ -105,7 +105,6 @@ impl<T> CallbackContext<T> {
     /// # Safety
     /// - `raw` must have been produced by [`Self::new`] (or
     ///   [`Self::into_raw`]) and its retained reference must still be alive.
-    #[cfg(test)]
     pub unsafe fn clone_arc_from_raw(raw: usize) -> Arc<T> {
         unsafe {
             let ptr = raw as *const T;
@@ -243,6 +242,71 @@ where
     let future = signal.listen();
     start_op()?; // Synchronous failure -> return Err, listener abandoned
     future.await.map_err(E::from)
+}
+
+#[cfg(test)]
+pub(crate) mod test_support {
+    use futures_util::task::{ArcWake, waker_ref};
+    use std::{
+        future::Future,
+        pin::Pin,
+        sync::{
+            Arc, Mutex,
+            atomic::{AtomicUsize, Ordering},
+            mpsc::{self, Receiver, SyncSender},
+        },
+        task::Context,
+    };
+
+    pub(crate) struct InlinePoller {
+        future: Mutex<Option<Pin<Box<dyn Future<Output = ()> + Send>>>>,
+        wakes: AtomicUsize,
+        completed: SyncSender<()>,
+    }
+
+    impl InlinePoller {
+        pub(crate) fn new(
+            future: impl Future<Output = ()> + Send + 'static,
+        ) -> (Arc<Self>, Receiver<()>) {
+            let (completed, receiver) = mpsc::sync_channel(1);
+            (
+                Arc::new(Self {
+                    future: Mutex::new(Some(Box::pin(future))),
+                    wakes: AtomicUsize::new(0),
+                    completed,
+                }),
+                receiver,
+            )
+        }
+
+        pub(crate) fn poll(this: &Arc<Self>) {
+            let waker = waker_ref(this);
+            let mut cx = Context::from_waker(&waker);
+            let mut slot = this.future.lock().unwrap();
+            let ready = slot
+                .as_mut()
+                .is_some_and(|future| future.as_mut().poll(&mut cx).is_ready());
+            if ready {
+                slot.take();
+                let _ = this.completed.send(());
+            }
+        }
+
+        pub(crate) fn wake_count(&self) -> usize {
+            self.wakes.load(Ordering::Relaxed)
+        }
+
+        pub(crate) fn is_complete(&self) -> bool {
+            self.future.lock().unwrap().is_none()
+        }
+    }
+
+    impl ArcWake for InlinePoller {
+        fn wake_by_ref(arc_self: &Arc<Self>) {
+            arc_self.wakes.fetch_add(1, Ordering::Relaxed);
+            Self::poll(arc_self);
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
