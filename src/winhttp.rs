@@ -16,12 +16,9 @@ use crate::{
 };
 use bytes::BytesMut;
 use http::{StatusCode, Version};
-use std::{
-    mem::size_of,
-    sync::{
-        Arc, Condvar, Mutex,
-        atomic::{AtomicU32, Ordering},
-    },
+use std::sync::{
+    Arc, Condvar, Mutex,
+    atomic::{AtomicU32, Ordering},
 };
 use windows_sys::Win32::Networking::WinHttp::*;
 
@@ -511,79 +508,29 @@ unsafe fn winhttp_callback_body(
         }
 
         WINHTTP_CALLBACK_STATUS_WRITE_COMPLETE => {
-            // WRITE_COMPLETE reports dw_info_length in bytes.
-            let bytes = if !lpv_info.is_null() && dw_info_length as usize >= size_of::<u32>() {
-                unsafe { *(lpv_info as *const u32) }
-            } else {
-                0
-            };
+            let bytes = unsafe { abi::winhttp_callback_u32(lpv_info, dw_info_length) }.unwrap_or(0);
             state.signal.signal(CallbackEvent::WriteComplete(bytes));
         }
 
         WINHTTP_CALLBACK_STATUS_REQUEST_ERROR => {
-            // REQUEST_ERROR reports dw_info_length in bytes.
-            // Guard against a buggy/short `lpv_info` delivery (deref of a
-            // null or undersized pointer is UB). Fallback signals an
-            // internal error so the awaiter doesn't hang.
-            let code = if !lpv_info.is_null()
-                && dw_info_length as usize >= size_of::<WINHTTP_ASYNC_RESULT>()
-            {
-                // SAFETY: null-checked above; payload is at least one struct
-                // worth of bytes per the length check.
-                unsafe { (*(lpv_info as *const WINHTTP_ASYNC_RESULT)).dwError }
-            } else {
-                ERROR_WINHTTP_INTERNAL_ERROR
-            };
-            state.signal.signal(CallbackEvent::Win32Error(code));
+            // Guard against a buggy/short payload. The fallback still signals
+            // an internal error so the awaiter cannot hang.
+            let result = unsafe { abi::winhttp_callback_async_result(lpv_info, dw_info_length) };
+            handle_request_error(state, result);
         }
 
         WINHTTP_CALLBACK_STATUS_SECURE_FAILURE => {
-            // SECURE_FAILURE reports dw_info_length in bytes.
-            // Same null/short-buffer guard as REQUEST_ERROR.
-            let flags = if !lpv_info.is_null() && dw_info_length as usize >= size_of::<u32>() {
-                // SAFETY: null-checked above; size verified.
-                unsafe { *(lpv_info as *const u32) }
-            } else {
-                0
-            };
-            // Release: pairs with the Acquire load in callback_error_to_error
-            // so the executor thread observes the stored flags.  (On x86 this
-            // compiles identically to Relaxed -- the stronger ordering is for
-            // correctness on weakly-ordered architectures and clarity.)
-            state.tls_failure_flags.store(flags, Ordering::Release);
-            // Don't signal -- the subsequent REQUEST_ERROR will carry the error.
+            let flags = unsafe { abi::winhttp_callback_u32(lpv_info, dw_info_length) }.unwrap_or(0);
+            record_secure_failure(state, flags);
         }
 
         WINHTTP_CALLBACK_STATUS_REDIRECT => {
             // REDIRECT explicitly reports a UTF-16 character count:
             // https://learn.microsoft.com/windows/win32/api/winhttp/nc-winhttp-winhttp_status_callback#parameters
-            let redirect_char_count = dw_info_length as usize;
-            let parsed =
-                unsafe { crate::util::wide_to_string(lpv_info.cast(), Some(redirect_char_count)) }
-                    .and_then(|new_url| {
-                        // Parse before logging so credentials in valid userinfo are
-                        // represented only by the redacted Url type.
-                        new_url.parse::<crate::url::Url>().map_err(|_| {
-                            Error::request(
-                                "WinHTTP redirect target is unparsable; aborting to avoid \
-                             leaking sensitive headers to an unclassifiable origin",
-                            )
-                        })
-                    });
-            match parsed {
-                Ok(parsed) => {
-                    #[cfg(feature = "tracing")]
-                    if state.verbose {
-                        trace!(url = %parsed, "WinHTTP: redirect");
-                    }
-                    strip_sensitive_headers_on_cross_origin_redirect(hinternet, state, &parsed);
-                }
-                Err(reason) => {
-                    // The target origin cannot be classified, so abort before
-                    // WinHTTP can forward sensitive headers.
-                    state.abort_from_callback(hinternet, reason);
-                }
-            }
+            let target = unsafe {
+                crate::util::wide_to_string(lpv_info.cast(), Some(dw_info_length as usize))
+            };
+            handle_redirect(hinternet, state, target);
         }
 
         // Verbose logging for connection-level events
@@ -595,6 +542,51 @@ unsafe fn winhttp_callback_body(
         }
         #[cfg(not(feature = "tracing"))]
         _ => {}
+    }
+}
+
+fn handle_request_error(state: &RequestState, result: Option<(usize, u32)>) {
+    let code = result.map_or(ERROR_WINHTTP_INTERNAL_ERROR, |(_operation, code)| code);
+    state.signal.signal(CallbackEvent::Win32Error(code));
+}
+
+fn record_secure_failure(state: &RequestState, flags: u32) {
+    // Release pairs with the Acquire load in callback_error_to_error so the
+    // executor thread observes the stored flags. On x86 this compiles
+    // identically to Relaxed; the stronger ordering documents correctness on
+    // weakly ordered architectures.
+    state.tls_failure_flags.store(flags, Ordering::Release);
+    // The subsequent REQUEST_ERROR carries the operation failure.
+}
+
+fn handle_redirect(
+    request_handle: *mut core::ffi::c_void,
+    state: &RequestState,
+    target: Result<String, Error>,
+) {
+    let parsed = target.and_then(|new_url| {
+        // Parse before logging so credentials in valid userinfo are represented
+        // only by the redacted Url type.
+        new_url.parse::<crate::url::Url>().map_err(|_| {
+            Error::request(
+                "WinHTTP redirect target is unparsable; aborting to avoid \
+                 leaking sensitive headers to an unclassifiable origin",
+            )
+        })
+    });
+    match parsed {
+        Ok(parsed) => {
+            #[cfg(feature = "tracing")]
+            if state.verbose {
+                trace!(url = %parsed, "WinHTTP: redirect");
+            }
+            strip_sensitive_headers_on_cross_origin_redirect(request_handle, state, &parsed);
+        }
+        Err(reason) => {
+            // The target origin cannot be classified, so abort before WinHTTP
+            // can forward sensitive headers.
+            state.abort_from_callback(request_handle, reason);
+        }
     }
 }
 
@@ -610,7 +602,8 @@ unsafe fn winhttp_callback_body(
 fn log_verbose_status(status: u32, info: *mut std::ffi::c_void, info_length: u32) {
     match status {
         WINHTTP_CALLBACK_STATUS_RESOLVING_NAME => {
-            // Diagnostic strings are NUL-terminated  LPWSTRs & do not define the unit of info_length.
+            // Diagnostic strings are NUL-terminated LPWSTRs and do not define
+            // the unit of info_length.
             let name = unsafe { crate::util::wide_to_string_lossy(info.cast(), None) };
             trace!(name = %name, "WinHTTP: resolving name");
         }
@@ -631,24 +624,14 @@ fn log_verbose_status(status: u32, info: *mut std::ffi::c_void, info_length: u32
             trace!("WinHTTP: sending request");
         }
         WINHTTP_CALLBACK_STATUS_REQUEST_SENT => {
-            // REQUEST_SENT reports info_length in bytes.
-            let bytes = if !info.is_null() && info_length as usize >= size_of::<u32>() {
-                unsafe { *(info as *const u32) }
-            } else {
-                0
-            };
+            let bytes = unsafe { abi::winhttp_callback_u32(info, info_length) }.unwrap_or(0);
             trace!(bytes = bytes, "WinHTTP: request sent");
         }
         WINHTTP_CALLBACK_STATUS_RECEIVING_RESPONSE => {
             trace!("WinHTTP: receiving response");
         }
         WINHTTP_CALLBACK_STATUS_RESPONSE_RECEIVED => {
-            // RESPONSE_RECEIVED reports info_length in bytes.
-            let bytes = if !info.is_null() && info_length as usize >= size_of::<u32>() {
-                unsafe { *(info as *const u32) }
-            } else {
-                0
-            };
+            let bytes = unsafe { abi::winhttp_callback_u32(info, info_length) }.unwrap_or(0);
             trace!(bytes = bytes, "WinHTTP: response received");
         }
         _ => {}

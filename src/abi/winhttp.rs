@@ -155,20 +155,24 @@ pub(crate) fn winhttp_set_timeouts(
 // WinHttpSetOption -- typed helpers
 // ---------------------------------------------------------------------------
 
+fn winhttp_set_option<T>(handle: RawWinHttpHandle, option: u32, value: &T) -> Result<(), Error> {
+    unsafe {
+        check_win32_bool(WinHttpSetOption(
+            handle,
+            option,
+            (value as *const T).cast(),
+            super::dword_size_of::<T>(),
+        ))
+    }
+}
+
 /// `WinHttpSetOption` with a `u32` value.
 pub(crate) fn winhttp_set_option_u32(
     handle: RawWinHttpHandle,
     option: u32,
     value: u32,
 ) -> Result<(), Error> {
-    unsafe {
-        check_win32_bool(WinHttpSetOption(
-            handle,
-            option,
-            &value as *const u32 as *const core::ffi::c_void,
-            super::dword_size_of::<u32>(),
-        ))
-    }
+    winhttp_set_option(handle, option, &value)
 }
 
 /// `WINHTTP_NO_CLIENT_CERT_CONTEXT`, a null `LPVOID`.  `windows-sys` 0.61 does
@@ -199,14 +203,50 @@ pub(crate) fn winhttp_set_option_usize(
     option: u32,
     value: usize,
 ) -> Result<(), Error> {
-    unsafe {
-        check_win32_bool(WinHttpSetOption(
-            handle,
-            option,
-            &value as *const usize as *const core::ffi::c_void,
-            super::dword_size_of::<usize>(),
-        ))
+    winhttp_set_option(handle, option, &value)
+}
+
+// ---------------------------------------------------------------------------
+// WinHTTP callback payload decoding
+// ---------------------------------------------------------------------------
+
+unsafe fn winhttp_callback_value<T: Copy>(
+    info: *mut core::ffi::c_void,
+    info_byte_len: u32,
+) -> Option<T> {
+    if info.is_null() || info_byte_len < super::dword_size_of::<T>() {
+        return None;
     }
+    Some(unsafe { info.cast::<T>().read_unaligned() })
+}
+
+/// Decode a callback payload containing one `u32`.
+///
+/// Returns `None` for a null or undersized payload.
+///
+/// # Safety
+///
+/// A non-null `info` must be valid for one readable `u32`.
+pub(crate) unsafe fn winhttp_callback_u32(
+    info: *mut core::ffi::c_void,
+    info_byte_len: u32,
+) -> Option<u32> {
+    unsafe { winhttp_callback_value(info, info_byte_len) }
+}
+
+/// Decode a `WINHTTP_ASYNC_RESULT` callback payload.
+///
+/// Returns `None` for a null or undersized payload.
+///
+/// # Safety
+///
+/// A non-null `info` must be valid for one readable `WINHTTP_ASYNC_RESULT`.
+pub(crate) unsafe fn winhttp_callback_async_result(
+    info: *mut core::ffi::c_void,
+    info_byte_len: u32,
+) -> Option<(usize, u32)> {
+    let result: WINHTTP_ASYNC_RESULT = unsafe { winhttp_callback_value(info, info_byte_len) }?;
+    Some((result.dwResult, result.dwError))
 }
 
 /// `WinHttpSetOption(WINHTTP_OPTION_PROXY)` -- override to direct (no proxy).
