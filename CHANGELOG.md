@@ -4,14 +4,15 @@ All notable changes to this project will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/), and this project adheres to Semantic Versioning.
 
-## Unreleased
+## 0.5.8
 
 ### Fixed
-- DLL-host safety: defer WinHTTP session shutdown onto module-retained Windows threadpool work and keep the module loaded across timer callbacks, preventing DLL-unload crashes (including null-context session callbacks) and inline-waker deadlocks.
+- DLL-host safety: keep the DLL loaded across deferred WinHTTP session shutdown and timer callbacks, preventing DLL-unload crashes (including null-context session callbacks) and inline-waker deadlocks.
 - Memory safety: correct use-after-free when an in-flight `Response::chunk()` future is dropped and `chunk()` is called again.
 - DLL load: load system icu.dll from system32 to prevent dll planting.
 - HTTP Timeouts: keep explicit zero and positive sub-millisecond phase timeouts finite by clamping/rounding to 1ms.
 - Parsing - URL: replace the hybrid WinHttpCrackUrl/bespoke URL parser with RFC 3986/3987-conformant parsing via `fluent-uri` and ICU UTS #46 handling with `IdnToAscii` fallback.
+- URL queries: preserve existing nonempty query strings and omit trailing `?` when `RequestBuilder::query()` serializes to empty.
 - Parsing: replace ad hoc Content-Type parsing with `mime` crate for more precise edge-case handling.
 - Request bodies: retry unwritten bytes after partial `WinHttpWriteData` success.
 - Charset decoding: match WHATWG BOM precedence over declared charsets and UTF-16LE/BE replacement behavior for malformed surrogates and odd trailing bytes.
@@ -19,7 +20,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 - TLS: When configured, honor dangerous-invalid-certs setting for HTTPS destinations reached through HTTP-to-HTTPS redirects.
 - WinHTTP callbacks: prevent valid redirects from being rejected and DNS/server diagnostics from being truncated when decoding UTF-16 callback strings.
 - URL userinfo: preserve percent-encoded accessors and construct Basic authentication from exact decoded octets, including non-UTF-8 values and empty usernames; consumed credentials are removed from built request URLs.
-- Client certificates: a server that requests cert is answered with an empty cert for `reqwest` parity.
+- Client certificates: a server that requests a cert is answered with an empty cert for `reqwest` parity.
 
 ### Changed
 - CI - Supply chain: SHA-pin all external actions in CI.
