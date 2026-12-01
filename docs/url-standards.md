@@ -119,7 +119,7 @@ Wrest uses:
 1. [`fluent-uri`](https://docs.rs/fluent-uri) for RFC parsing, component
    validation, and reference resolution;
 2. Windows system ICU for nontransitional UTS #46 processing of Unicode
-   registered names; and
+   registered names, with NLS fallback when `icu.dll` is unavailable; and
 3. WinHTTP for transport after the URL has been separated into host, port,
    path, and query.
 
@@ -131,9 +131,10 @@ fragment components and distinguishes empty query and fragment components from
 absent ones. Percent-encoded registered-name hosts are rejected rather than
 decoded.
 
-Unicode domains are converted lazily with system ICU. If ICU is unavailable,
-Unicode domain parsing returns `ParseError::IdnaError`. ASCII registered names
-bypass ICU, including `xn--` spellings that WHATWG would validate as A-labels.
+Unicode domains are converted lazily with system ICU (`icu.dll`, shipped in
+Windows 10 version 1903+), with NLS fallback on older Windows releases. ASCII
+registered names bypass IDNA conversion, including `xn--` spellings that WHATWG
+would validate as A-labels.
 
 The native URL type accepts only `http` and `https` because WinHTTP is the
 transport.
@@ -144,5 +145,7 @@ transport.
 syntax, resolve references, or perform IDNA processing. Its encoding flags
 also either decode existing escapes or escape the percent sign again.
 
-Wrest does not fall back to Win32 `IdnToAscii`: it maps `faß.de` to `fass.de`,
-while UTS #46 maps it to `xn--fa-hia.de`. Those are different destinations.
+When `icu.dll` is available, Wrest uses nontransitional UTS #46 (`faß.de` →
+`xn--fa-hia.de`); on older Windows releases without `icu.dll`, the NLS
+`IdnToAscii` fallback applies IDNA2003 (`faß.de` → `fass.de`), matching
+WinHTTP's own host conversion on those systems.

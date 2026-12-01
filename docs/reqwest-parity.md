@@ -23,7 +23,7 @@ Each row is a single public API item. Status meanings:
 | `Response` | ✓ | ✓ | ✅ | |
 | `Body` | ✓ | ✓ | ✅ | |
 | `Error` / `Result` | ✓ | ✓ | ✅ | |
-| `Url` | ✓ | ✓ | ✅ | reqwest re-exports `url::Url`; wrest provides its own RFC 3986/3987 `Url` type backed by `fluent-uri` and ICU. For WHATWG/RFC 3986 error recovery differences, see **Url Methods** |
+| `Url` | ✓ | ✓ | ✅ | reqwest re-exports `url::Url`; wrest provides its own RFC 3986/3987 `Url` type backed by `fluent-uri` and ICU with NLS fallback. For WHATWG/RFC 3986 error recovery differences, see **Url Methods** |
 | `Method` | ✓ | ✓ | ✅ | |
 | `StatusCode` | ✓ | ✓ | ✅ | |
 | `Version` (http) | ✓ | ✓ | ✅ | |
@@ -325,7 +325,8 @@ Each row is a single public API item. Status meanings:
 ## `Url` Methods
 
 wrest provides its own strict HTTP(S) RFC 3986/3987 `Url` type backed by
-`fluent-uri` + ICU for non-ASCII domains. The reqwest passthrough uses WHATWG
+`fluent-uri` + ICU (with NLS fallback) for non-ASCII domains. The reqwest
+passthrough uses WHATWG
 via the `url` crate. Valid RFC input generally has the same component meaning
 (though WHATWG normalization and special-host policies can differ); malformed
 input requiring WHATWG recovery may be rejected.
@@ -340,7 +341,7 @@ are feasible future work unless noted otherwise.
 |------|---------------------|---------------|-------|
 | Error type of `parse()` / `FromStr` | `url::ParseError` | `wrest::ParseError` | Variant names mirror `url::ParseError` plus wrest-specific `InvalidUrl` and `UnsupportedScheme`; `InvalidUrl` covers strict RFC syntax failures. Display strings match exactly for shared variants. |
 | Scheme restriction | Any | `http` / `https` only | WinHTTP limitation |
-| IDNA (international domains) | UTS #46 Punycode | UTS #46 Punycode | Non-ASCII domains return `IdnaError` when ICU is unavailable (very old Windows) |
+| IDNA (international domains) | UTS #46 Punycode | UTS #46 Punycode | Falls back to NLS (`IdnToAscii`, IDNA2003) when `icu.dll` is unavailable (pre-Windows 10 1903) |
 
 ### Accessor methods
 
