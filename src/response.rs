@@ -37,6 +37,8 @@ pub struct Response {
     /// Without this, dropping the `Client` (and thus `ClientInner`) while a
     /// `Response` is still streaming would close the session handle, which
     /// invalidates the child request handle and causes `OPERATION_CANCELLED`.
+    /// Declared after `raw` so dropping `Response` closes the request handle
+    /// before dropping the last `Client` closes the session.
     _client: Client,
 }
 
@@ -182,14 +184,16 @@ impl Response {
     ///
     /// If a total timeout was configured on the [`Client`](crate::Client),
     /// each chunk read is raced against the remaining deadline.
+    ///
+    /// Dropping an in-flight `chunk()` future cancels the request; subsequent
+    /// `chunk()` calls return an error.
     pub async fn chunk(&mut self) -> Result<Option<Bytes>, Error> {
-        // The read result, or `None` if a timeout expired.
+        // The read result, or `None` if the total-request deadline elapsed.
         //
-        // The borrow of `self.raw` is scoped to this block so that after
-        // it ends, `self.raw.take()` can close the WinHTTP handle.  This
-        // is critical on timeout: closing the handle cancels any in-flight
-        // async operation and prevents late callbacks from misrouting
-        // through the shared `CompletionSignal`.
+        // Scope the borrow of `self.raw` to this block so the timeout arm
+        // below can call `self.raw.take()`, closing the request handle if
+        // `remaining.is_zero()` returned before `read_future` was polled (or
+        // releasing our handle wrapper after `read_future` was dropped).
         let outcome: Option<Option<Bytes>> = {
             let raw = self
                 .raw
@@ -226,11 +230,9 @@ impl Response {
                 Ok(result)
             }
             None => {
-                // Timeout expired.  Close the WinHTTP handle to cancel any
-                // in-flight async I/O.  Without this, a late callback from
-                // the cancelled operation could misroute through the shared
-                // CompletionSignal if chunk() were called again on this
-                // response.
+                // Timeout elapsed (either before polling `read_future` or by
+                // dropping an in-flight `read_future`). Dropping `self.raw`
+                // ensures the request handle is closed either way.
                 self.raw.take();
                 Err(Error::timeout("total request timeout elapsed during body read")
                     .with_url(self.url.clone()))

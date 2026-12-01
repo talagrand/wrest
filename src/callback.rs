@@ -34,11 +34,10 @@ use std::{
 /// happens automatically when this value is dropped, **unless** ownership
 /// has been transferred to the OS via [`Self::into_raw`] (in which case
 /// the OS callback that owns the retained reference must call
-/// [`Self::drop_raw`] exactly once when it has finished).
+/// [`Self::take_arc_from_raw`] exactly once when it has finished).
 ///
-/// Inside a callback, recover the value with [`Self::borrow_raw`] (no
-/// refcount change) or [`Self::clone_arc_from_raw`] (extra strong ref
-/// for the duration of the callback).
+/// Inside a callback, borrow the retained value with [`Self::borrow_raw`] or
+/// recover a strong reference with [`Self::clone_arc_from_raw`].
 ///
 /// Auto-traits are inherited from `Arc<T>` via `PhantomData`, so
 /// `CallbackContext<T>: Send + Sync` iff `T: Send + Sync` -- matching
@@ -69,7 +68,7 @@ impl<T> CallbackContext<T> {
     ///
     /// Use this when ownership of the retained reference is transferred
     /// to an OS callback whose final invocation will call
-    /// [`Self::drop_raw`].  Until that final callback runs, the
+    /// [`Self::take_arc_from_raw`]. Until that final callback runs, the
     /// `Arc<T>` stays alive.
     pub fn into_raw(self) -> usize {
         let raw = self.raw;
@@ -84,42 +83,33 @@ impl<T> CallbackContext<T> {
     ///
     /// # Safety
     /// - `raw` must have been produced by [`Self::new`] (or
-    ///   [`Self::into_raw`]) and not yet dropped via [`Self::drop_raw`].
+    ///   [`Self::into_raw`]) and its retained reference must still be alive.
     pub unsafe fn borrow_raw<'a>(raw: usize) -> &'a T {
         unsafe { &*(raw as *const T) }
+    }
+
+    /// Take ownership of the retained `Arc<T>` from a raw context pointer.
+    ///
+    /// # Safety
+    /// - `raw` must have been produced by [`Self::into_raw`].
+    /// - Must be called exactly once for that retained reference.
+    pub unsafe fn take_arc_from_raw(raw: usize) -> Arc<T> {
+        unsafe { Arc::from_raw(raw as *const T) }
     }
 
     /// Clone the underlying `Arc<T>` from a raw context pointer.
     ///
     /// Increments the strong count by one; the original retained
-    /// reference is untouched.  Useful when a callback needs to keep
-    /// the value alive across an action that may invalidate the raw
-    /// pointer (e.g. the final callback calling [`Self::drop_raw`]).
+    /// reference is untouched.
     ///
     /// # Safety
     /// - `raw` must have been produced by [`Self::new`] (or
-    ///   [`Self::into_raw`]) and not yet dropped via [`Self::drop_raw`].
+    ///   [`Self::into_raw`]) and its retained reference must still be alive.
     pub unsafe fn clone_arc_from_raw(raw: usize) -> Arc<T> {
         unsafe {
             let ptr = raw as *const T;
             Arc::increment_strong_count(ptr);
             Arc::from_raw(ptr)
-        }
-    }
-
-    /// Drop a raw context pointer, releasing the retained strong ref.
-    ///
-    /// Use this from the **final** OS callback (e.g.,
-    /// `WINHTTP_CALLBACK_STATUS_HANDLE_CLOSING`) that owns a context
-    /// previously released via [`Self::into_raw`].
-    ///
-    /// # Safety
-    /// - `raw` must have been produced by [`Self::new`] (or
-    ///   [`Self::into_raw`]) and not yet dropped via this function.
-    /// - Must be called exactly once per retained reference.
-    pub unsafe fn drop_raw(raw: usize) {
-        unsafe {
-            drop(Arc::from_raw(raw as *const T));
         }
     }
 }
@@ -254,6 +244,71 @@ where
     future.await.map_err(E::from)
 }
 
+#[cfg(test)]
+pub(crate) mod test_support {
+    use futures_util::task::{ArcWake, waker_ref};
+    use std::{
+        future::Future,
+        pin::Pin,
+        sync::{
+            Arc, Mutex,
+            atomic::{AtomicUsize, Ordering},
+            mpsc::{self, Receiver, SyncSender},
+        },
+        task::Context,
+    };
+
+    pub(crate) struct InlinePoller {
+        future: Mutex<Option<Pin<Box<dyn Future<Output = ()> + Send>>>>,
+        wakes: AtomicUsize,
+        completed: SyncSender<()>,
+    }
+
+    impl InlinePoller {
+        pub(crate) fn new(
+            future: impl Future<Output = ()> + Send + 'static,
+        ) -> (Arc<Self>, Receiver<()>) {
+            let (completed, receiver) = mpsc::sync_channel(1);
+            (
+                Arc::new(Self {
+                    future: Mutex::new(Some(Box::pin(future))),
+                    wakes: AtomicUsize::new(0),
+                    completed,
+                }),
+                receiver,
+            )
+        }
+
+        pub(crate) fn poll(this: &Arc<Self>) {
+            let waker = waker_ref(this);
+            let mut cx = Context::from_waker(&waker);
+            let mut slot = this.future.lock().unwrap();
+            let ready = slot
+                .as_mut()
+                .is_some_and(|future| future.as_mut().poll(&mut cx).is_ready());
+            if ready {
+                slot.take();
+                let _ = this.completed.send(());
+            }
+        }
+
+        pub(crate) fn wake_count(&self) -> usize {
+            self.wakes.load(Ordering::Relaxed)
+        }
+
+        pub(crate) fn is_complete(&self) -> bool {
+            self.future.lock().unwrap().is_none()
+        }
+    }
+
+    impl ArcWake for InlinePoller {
+        fn wake_by_ref(arc_self: &Arc<Self>) {
+            arc_self.wakes.fetch_add(1, Ordering::Relaxed);
+            Self::poll(arc_self);
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
@@ -352,9 +407,8 @@ mod tests {
         drop(extra);
         assert_eq!(Arc::strong_count(&state), 2);
 
-        // SAFETY: `raw` is still the live retained reference; drop it
-        // exactly once.
-        unsafe { CallbackContext::<String>::drop_raw(raw) };
+        // SAFETY: `raw` is still the live retained reference; take it exactly once.
+        drop(unsafe { CallbackContext::<String>::take_arc_from_raw(raw) });
         assert_eq!(Arc::strong_count(&state), 1);
         assert_eq!(*state, "hello");
     }

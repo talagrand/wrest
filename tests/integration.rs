@@ -216,6 +216,136 @@ async fn streaming_chunks() {
     assert!(chunks >= 1, "should have received at least one chunk");
 }
 
+/// Cancelling a pending body read closes the request without allowing a later
+/// read to replace the buffer still owned by WinHTTP.
+#[cfg(native_winhttp)]
+#[tokio::test]
+async fn cancelled_chunk_cannot_resume_body() {
+    use futures_util::task::noop_waker_ref;
+    use std::{
+        future::Future,
+        io::{Read, Write},
+        net::TcpListener,
+        sync::mpsc,
+        task::{Context, Poll},
+    };
+
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind test server");
+    let address = listener.local_addr().expect("test server address");
+    let (dropped_tx, dropped_rx) = mpsc::channel();
+    let server = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().expect("accept request");
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .expect("set request timeout");
+
+        let mut request = Vec::new();
+        let mut buffer = [0u8; 1024];
+        while !request.windows(4).any(|window| window == b"\r\n\r\n") {
+            let read = stream.read(&mut buffer).expect("read request");
+            assert_ne!(read, 0, "client closed before sending request headers");
+            request.extend_from_slice(&buffer[..read]);
+        }
+
+        stream
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\n")
+            .expect("write response headers");
+        stream.flush().expect("flush response headers");
+
+        dropped_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("client should drop pending chunk future");
+        stream
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .expect("set disconnect timeout");
+        let mut probe = [0u8; 1];
+        match stream.read(&mut probe) {
+            Ok(0) => {}
+            Err(err)
+                if !matches!(
+                    err.kind(),
+                    std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
+                ) => {}
+            other => {
+                panic!(
+                    "expected client request cancellation to close or reset connection, got {other:?}"
+                )
+            }
+        }
+    });
+
+    let mut response = Client::builder()
+        .no_proxy()
+        .build()
+        .expect("client build")
+        .get(format!("http://{address}/cancel"))
+        .send()
+        .await
+        .expect("response headers");
+
+    let mut first_read = Box::pin(response.chunk());
+    let mut context = Context::from_waker(noop_waker_ref());
+    assert!(matches!(first_read.as_mut().poll(&mut context), Poll::Pending));
+    drop(first_read);
+    dropped_tx.send(()).expect("server thread waiting");
+
+    let error = response
+        .chunk()
+        .await
+        .expect_err("cancelled body cannot resume");
+    assert!(error.is_body(), "unexpected error after cancellation: {error}");
+
+    server.join().expect("test server thread");
+}
+
+#[cfg(native_winhttp)]
+#[test]
+fn thread_local_client_drops_cleanly_at_process_exit() {
+    use std::{process::Stdio, time::Instant};
+
+    const CHILD_ENV: &str = "WREST_TEST_PROCESS_EXIT_CHILD";
+    if std::env::var_os(CHILD_ENV).is_some() {
+        thread_local! {
+            static CLIENT: Client = Client::builder().no_proxy().build().expect("client build");
+        }
+        CLIENT.with(|_| {});
+        std::process::exit(0);
+    }
+
+    let mut child = std::process::Command::new(std::env::current_exe().expect("test binary path"))
+        .arg("--exact")
+        .arg("thread_local_client_drops_cleanly_at_process_exit")
+        .arg("--nocapture")
+        .env(CHILD_ENV, "1")
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn process-exit child");
+
+    let start = Instant::now();
+    let status = loop {
+        if let Some(status) = child.try_wait().expect("poll process-exit child") {
+            break status;
+        }
+        if start.elapsed() >= Duration::from_secs(10) {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("process-exit child hung for more than 10s during WinHTTP/threadpool teardown");
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    };
+
+    let output = child
+        .wait_with_output()
+        .expect("collect process-exit child output");
+    assert!(
+        status.success(),
+        "process exit with live thread_local Client failed ({:?}): {}",
+        status.code(),
+        String::from_utf8_lossy(&output.stderr),
+    );
+}
+
 /// `error_for_status`: consuming check returns Err for 4xx/5xx, Ok for 2xx.
 /// Full status-code matrix is covered by `response::tests::error_for_status_table`.
 #[tokio::test]

@@ -18,11 +18,11 @@
 //! 2. drops the [`CallbackContext`], which releases the retained
 //!    context `Arc` that was passed to the OS as the callback's context.
 //!
-//! After the inner `ThreadpoolTimer` is dropped, no callback can re-enter
-//! this DLL.  Hosts that drain outstanding
-//! `Client`/`Response`/`Delay` before `FreeLibrary` will have nothing in
-//! flight.  This matches the contract already documented for the
-//! WinHTTP status callback.
+//! Before signaling the waker, `timer_callback` clones `TimerState` and
+//! calls `DisassociateCurrentThreadFromCallback` so an inline-polling waker
+//! that drops `Delay` will not deadlock in `WaitForThreadpoolTimerCallbacks`.
+//! The timer's callback environment keeps the DLL loaded until
+//! `timer_callback` returns.
 //!
 //! # Clock semantics
 //!
@@ -42,57 +42,20 @@ use std::{
     task::{Context, Poll},
     time::Duration,
 };
-use windows_sys::Win32::System::Threading::{PTP_CALLBACK_INSTANCE, PTP_TIMER};
+use windows_sys::Win32::System::Threading::{
+    DisassociateCurrentThreadFromCallback, PTP_CALLBACK_INSTANCE, PTP_TIMER,
+};
 
 // ---------------------------------------------------------------------------
 // Shared state
 // ---------------------------------------------------------------------------
 
 /// Heap state shared between the `Delay` future and the threadpool
-/// callback.  Lives in an `Arc` whose strong count is held by the
-/// `Delay` (for polling) plus a retained clone passed as the timer
-/// callback's context (released in `Drop`).
+/// callback. Lives in an `Arc` whose strong count is held by the `Delay` (for
+/// polling), a retained clone passed as the timer callback's context, and a
+/// callback-local clone while an invocation is active.
 struct TimerState {
     signal: CompletionSignal<()>,
-}
-
-// ---------------------------------------------------------------------------
-// Debug-only callback re-entry guard
-// ---------------------------------------------------------------------------
-
-#[cfg(debug_assertions)]
-mod debug {
-    use windows_sys::Win32::System::Threading::PTP_TIMER;
-
-    thread_local! {
-        pub(super) static TIMER_CALLBACK_STACK: std::cell::RefCell<Vec<usize>> =
-            const { std::cell::RefCell::new(Vec::new()) };
-    }
-
-    pub(super) struct TimerCallbackStackGuard {
-        timer: usize,
-    }
-
-    impl TimerCallbackStackGuard {
-        pub(super) fn enter(timer: PTP_TIMER) -> Self {
-            let timer = timer.cast_unsigned();
-            TIMER_CALLBACK_STACK.with(|stack| stack.borrow_mut().push(timer));
-            Self { timer }
-        }
-    }
-
-    impl Drop for TimerCallbackStackGuard {
-        fn drop(&mut self) {
-            TIMER_CALLBACK_STACK.with(|stack| {
-                let popped = stack.borrow_mut().pop();
-                debug_assert_eq!(
-                    popped,
-                    Some(self.timer),
-                    "threadpool timer callback stack tracking became unbalanced"
-                );
-            });
-        }
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -106,14 +69,13 @@ mod debug {
 /// # Safety
 ///
 /// Invoked by the OS with the retained `Arc<TimerState>` pointer that
-/// [`Delay::new`] passed to `CreateThreadpoolTimer`.  That pointer
-/// remains valid until `Delay::drop` (after
-/// `WaitForThreadpoolTimerCallbacks` returns) drops the
-/// [`CallbackContext`], which releases the strong reference.
+/// [`Delay::new`] passed to `CreateThreadpoolTimer`. The callback clones
+/// `TimerState` before disassociating and waking, so re-entrant `Delay::drop`
+/// may safely release the retained callback context.
 unsafe extern "system" fn timer_callback(
-    _instance: PTP_CALLBACK_INSTANCE,
+    instance: PTP_CALLBACK_INSTANCE,
     context: *mut core::ffi::c_void,
-    timer: PTP_TIMER,
+    _timer: PTP_TIMER,
 ) {
     if context.is_null() {
         return;
@@ -121,16 +83,17 @@ unsafe extern "system" fn timer_callback(
     // A panic across this `extern "system"` boundary into the OS
     // threadpool worker is UB; swallow it here.
     let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        #[cfg(debug_assertions)]
-        let _callback_stack_guard = debug::TimerCallbackStackGuard::enter(timer);
-        #[cfg(not(debug_assertions))]
-        let _ = timer;
-
-        // SAFETY: `context` is the live `CallbackContext<TimerState>`
-        // raw pointer owned by `Delay`; `Delay::drop` waits for this
-        // callback to finish before releasing it.
-        let state: &TimerState =
-            unsafe { CallbackContext::<TimerState>::borrow_raw(context as usize) };
+        // Clone `TimerState` before disassociating: once disassociated, an
+        // inline-polling waker can drop `Delay` and release the callback
+        // context while we are still inside `signal()`.
+        let state = unsafe { CallbackContext::<TimerState>::clone_arc_from_raw(context as usize) };
+        if instance != 0 {
+            // SAFETY: `instance` is the current callback, `state` is owned
+            // locally above, and `_timer` is not touched afterward. The
+            // timer's callback environment keeps this module loaded until
+            // `timer_callback` returns.
+            unsafe { DisassociateCurrentThreadFromCallback(instance) };
+        }
         state.signal.signal(());
     }));
 }
@@ -154,8 +117,9 @@ pub(crate) struct Delay {
     /// timer object.
     timer: Option<ThreadpoolTimer>,
     /// Retained `Arc<TimerState>` strong reference, if a timer was
-    /// successfully created.  Its `Drop` releases the reference after
-    /// `ThreadpoolTimer`'s own `Drop` has drained any in-flight callback.
+    /// successfully created.  Dropped only after `ThreadpoolTimer::drop`
+    /// ensures any started callback has cloned `TimerState` and disassociated
+    /// (or returned).
     callback_ctx: Option<CallbackContext<TimerState>>,
     /// Defensive strong reference to the same `TimerState`.  Required
     /// for the `CreateThreadpoolTimer`-failure path where there is no
@@ -197,8 +161,10 @@ impl Delay {
         let callback_ctx = CallbackContext::<TimerState>::new(&state);
 
         // SAFETY: `timer_callback` matches `PTP_TIMER_CALLBACK`'s ABI;
-        // `callback_ctx` keeps the `Arc<TimerState>` alive until `Drop`
-        // releases it after draining callbacks.
+        // `callback_ctx` stays valid until `Delay::drop` first drops
+        // `ThreadpoolTimer`, guaranteeing any started callback has cloned
+        // `TimerState` and disassociated (or returned) before `callback_ctx`
+        // is released.
         let timer = unsafe {
             ThreadpoolTimer::new(
                 Some(timer_callback),
@@ -271,27 +237,12 @@ impl Drop for Delay {
             return;
         };
 
-        #[cfg(debug_assertions)]
-        {
-            let timer_id = timer.as_raw().cast_unsigned();
-            debug::TIMER_CALLBACK_STACK.with(|stack| {
-                debug_assert!(
-                    !stack.borrow().contains(&timer_id),
-                    "Delay dropped while inside its own timer callback; \
-                     this suggests an executor/waker synchronously polled from wake"
-                );
-            });
-        }
-
-        // Drop the `ThreadpoolTimer`.  Its `Drop` impl follows:
-        // stop scheduling -> wait for in-flight callbacks ->
-        // close the timer object.  When this returns, no callback can
-        // dereference the context Arc.
+        // Stop scheduling and wait until any started callback has disassociated
+        // (after cloning `TimerState`) or returned.
         drop(timer);
 
-        // Safe to release the retained context ref: no callback can fire.
-        // Remaining field drop order (`_state`, `listener`, `fired`) is
-        // unconstrained for the same reason.
+        // Safe to drop now: no future callback can start, and any disassociated
+        // callback already holds its own `Arc<TimerState>`.
         let _ = self.callback_ctx.take();
     }
 }
@@ -303,9 +254,13 @@ impl Drop for Delay {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::callback::test_support::InlinePoller;
     use futures_executor::block_on;
-    use std::task::{Context, Poll, Waker};
-    use std::time::Instant;
+    use futures_util::future::{Either, select};
+    use std::{
+        task::{Context, Poll, Waker},
+        time::Instant,
+    };
 
     /// What state a `Delay` is in when its `Drop` runs.  Each variant
     /// exercises a different drain code path:
@@ -384,7 +339,6 @@ mod tests {
 
     #[test]
     fn races_with_select() {
-        use futures_util::future::{Either, select};
         let fast = Delay::new(Duration::from_millis(10));
         let slow = Delay::new(Duration::from_secs(60));
         let fast = std::pin::pin!(fast);
@@ -416,6 +370,19 @@ mod tests {
         }
     }
 
+    #[test]
+    fn inline_polling_waker_can_drop_delay_from_callback() {
+        let (poller, completed) =
+            InlinePoller::new(async { Delay::new(Duration::from_millis(50)).await });
+        InlinePoller::poll(&poller);
+
+        completed
+            .recv_timeout(Duration::from_secs(5))
+            .expect("inline Delay drop deadlocked its own timer callback");
+        assert_eq!(poller.wake_count(), 1);
+        assert!(poller.is_complete());
+    }
+
     /// Covers timer_callback: direct dispatch - is_null early return and valid-context signal path.
     #[test]
     fn timer_callback_dispatch_table() {
@@ -435,7 +402,7 @@ mod tests {
                 signal: CompletionSignal::new(),
             });
             let listener = state.signal.listen();
-            // Hold the retained ref; drop after the call (no drop_raw here).
+            // Hold the retained ref through the callback.
             let ctx = CallbackContext::<TimerState>::new(&state);
 
             let raw_ctx: *mut core::ffi::c_void = if *supply_ctx {
@@ -445,7 +412,8 @@ mod tests {
             };
 
             // SAFETY: `ctx` keeps Arc alive when supplied; null path returns
-            // early.  `timer` is by-value, only used as a stack-guard key.
+            // early. A null callback instance skips disassociation in this
+            // direct-dispatch unit test.
             unsafe {
                 timer_callback(0 as PTP_CALLBACK_INSTANCE, raw_ctx, 1 as PTP_TIMER);
             }

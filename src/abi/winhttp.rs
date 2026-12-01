@@ -2,7 +2,18 @@
 
 use super::{check_win32_bool, last_win32_error, to_wide};
 use crate::Error;
-use windows_sys::Win32::{Foundation::GetLastError, Networking::WinHttp::*};
+use windows_sys::Win32::{
+    Foundation::{
+        CloseHandle, ERROR_INVALID_HANDLE, GetLastError, HANDLE, WAIT_OBJECT_0, WAIT_TIMEOUT,
+    },
+    Networking::WinHttp::*,
+    System::Threading::{CreateEventW, WaitForSingleObject},
+};
+#[cfg(test)]
+use windows_sys::Win32::{
+    Foundation::{DUPLICATE_SAME_ACCESS, DuplicateHandle},
+    System::Threading::{GetCurrentProcess, SetEvent},
+};
 
 /// Raw handle type used by WinHTTP (`*mut c_void`).
 pub(crate) type RawWinHttpHandle = *mut core::ffi::c_void;
@@ -35,15 +46,22 @@ pub(crate) fn winhttp_open_session(
 }
 
 /// `WinHttpCloseHandle`.
-pub(crate) fn close_winhttp_handle(handle: RawWinHttpHandle) -> bool {
+pub(crate) fn close_winhttp_handle(handle: RawWinHttpHandle) -> Result<(), u32> {
     // Guard: most WinHTTP functions, including `WinHttpCloseHandle`,
     // trigger a STATUS_ACCESS_VIOLATION when passed a null handle
     // instead of returning an error code.  Always check before calling.
     if handle.is_null() {
-        return false;
+        return Err(ERROR_INVALID_HANDLE);
+    }
+    if super::process_shutdown_in_progress() {
+        return Ok(());
     }
 
-    unsafe { WinHttpCloseHandle(handle) != 0 }
+    if unsafe { WinHttpCloseHandle(handle) } != 0 {
+        Ok(())
+    } else {
+        Err(unsafe { GetLastError() })
+    }
 }
 
 /// `WinHttpSetStatusCallback` -- install a status callback on a handle.
@@ -89,20 +107,24 @@ pub(crate) fn winhttp_set_timeouts(
 // WinHttpSetOption -- typed helpers
 // ---------------------------------------------------------------------------
 
+fn winhttp_set_option<T>(handle: RawWinHttpHandle, option: u32, value: &T) -> Result<(), Error> {
+    unsafe {
+        check_win32_bool(WinHttpSetOption(
+            handle,
+            option,
+            (value as *const T).cast(),
+            super::dword_size_of::<T>(),
+        ))
+    }
+}
+
 /// `WinHttpSetOption` with a `u32` value.
 pub(crate) fn winhttp_set_option_u32(
     handle: RawWinHttpHandle,
     option: u32,
     value: u32,
 ) -> Result<(), Error> {
-    unsafe {
-        check_win32_bool(WinHttpSetOption(
-            handle,
-            option,
-            &value as *const u32 as *const core::ffi::c_void,
-            super::dword_size_of::<u32>(),
-        ))
-    }
+    winhttp_set_option(handle, option, &value)
 }
 
 /// `WINHTTP_NO_CLIENT_CERT_CONTEXT`, a null `LPVOID`.  `windows-sys` 0.61 does
@@ -133,14 +155,129 @@ pub(crate) fn winhttp_set_option_usize(
     option: u32,
     value: usize,
 ) -> Result<(), Error> {
-    unsafe {
-        check_win32_bool(WinHttpSetOption(
-            handle,
-            option,
-            &value as *const usize as *const core::ffi::c_void,
-            super::dword_size_of::<usize>(),
-        ))
+    winhttp_set_option(handle, option, &value)
+}
+
+/// `WinHttpSetOption` with a Win32 `HANDLE` value.
+pub(crate) fn winhttp_set_option_handle(
+    handle: RawWinHttpHandle,
+    option: u32,
+    value: HANDLE,
+) -> Result<(), Error> {
+    winhttp_set_option(handle, option, &value)
+}
+
+// ---------------------------------------------------------------------------
+// Win32 manual-reset events (used for WINHTTP_OPTION_UNLOAD_NOTIFY_EVENT)
+// ---------------------------------------------------------------------------
+
+/// Create an unsignaled manual-reset Win32 event.
+pub(crate) fn create_manual_reset_event() -> Result<HANDLE, Error> {
+    // Manual reset lets both the session-cleanup worker and test observers
+    // witness the one session-drained signal.
+    let handle = unsafe { CreateEventW(std::ptr::null(), 1, 0, std::ptr::null()) };
+    if !handle.is_null() {
+        Ok(handle)
+    } else {
+        Err(last_win32_error())
     }
+}
+
+/// Block up to `timeout_ms` until `handle` is signaled.
+///
+/// Returns `Ok(())` on `WAIT_OBJECT_0`, `Err(WAIT_TIMEOUT)` on timeout, or
+/// `Err(GetLastError())` on failure.
+pub(crate) fn wait_for_event_bounded(handle: HANDLE, timeout_ms: u32) -> Result<(), u32> {
+    match unsafe { WaitForSingleObject(handle, timeout_ms) } {
+        WAIT_OBJECT_0 => Ok(()),
+        WAIT_TIMEOUT => Err(WAIT_TIMEOUT),
+        _ => Err(unsafe { GetLastError() }),
+    }
+}
+
+/// Close a Win32 event `HANDLE` if non-null.
+pub(crate) fn close_event_handle(handle: HANDLE) {
+    if !handle.is_null() {
+        unsafe {
+            CloseHandle(handle);
+        }
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn duplicate_event_handle(handle: HANDLE) -> Result<HANDLE, u32> {
+    let process = unsafe { GetCurrentProcess() };
+    let mut duplicate = std::ptr::null_mut();
+    let ok = unsafe {
+        DuplicateHandle(process, handle, process, &mut duplicate, 0, 0, DUPLICATE_SAME_ACCESS)
+    };
+    if ok != 0 {
+        Ok(duplicate)
+    } else {
+        Err(unsafe { GetLastError() })
+    }
+}
+
+/// Wait up to `timeout_ms` for `handle`: `Ok(true)` if signaled, `Ok(false)` on timeout.
+#[cfg(test)]
+pub(crate) fn wait_for_event(handle: HANDLE, timeout_ms: u32) -> Result<bool, u32> {
+    match wait_for_event_bounded(handle, timeout_ms) {
+        Ok(()) => Ok(true),
+        Err(WAIT_TIMEOUT) => Ok(false),
+        Err(err) => Err(err),
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn set_event(handle: HANDLE) -> Result<(), u32> {
+    if unsafe { SetEvent(handle) } != 0 {
+        Ok(())
+    } else {
+        Err(unsafe { GetLastError() })
+    }
+}
+
+// ---------------------------------------------------------------------------
+// WinHTTP callback payload decoding
+// ---------------------------------------------------------------------------
+
+unsafe fn winhttp_callback_value<T: Copy>(
+    info: *mut core::ffi::c_void,
+    info_byte_len: u32,
+) -> Option<T> {
+    if info.is_null() || info_byte_len < super::dword_size_of::<T>() {
+        return None;
+    }
+    Some(unsafe { info.cast::<T>().read_unaligned() })
+}
+
+/// Decode a callback payload containing one `u32`.
+///
+/// Returns `None` for a null or undersized payload.
+///
+/// # Safety
+///
+/// A non-null `info` must be valid for one readable `u32`.
+pub(crate) unsafe fn winhttp_callback_u32(
+    info: *mut core::ffi::c_void,
+    info_byte_len: u32,
+) -> Option<u32> {
+    unsafe { winhttp_callback_value(info, info_byte_len) }
+}
+
+/// Decode a `WINHTTP_ASYNC_RESULT` callback payload.
+///
+/// Returns `None` for a null or undersized payload.
+///
+/// # Safety
+///
+/// A non-null `info` must be valid for one readable `WINHTTP_ASYNC_RESULT`.
+pub(crate) unsafe fn winhttp_callback_async_result(
+    info: *mut core::ffi::c_void,
+    info_byte_len: u32,
+) -> Option<(usize, u32)> {
+    let result: WINHTTP_ASYNC_RESULT = unsafe { winhttp_callback_value(info, info_byte_len) }?;
+    Some((result.dwResult, result.dwError))
 }
 
 /// `WinHttpSetOption(WINHTTP_OPTION_PROXY)` -- override to direct (no proxy).

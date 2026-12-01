@@ -49,6 +49,16 @@ fn check_win32_bool(result: i32) -> Result<(), Error> {
     }
 }
 
+/// Returns `true` once `ExitProcess` has begun loader teardown
+/// (`RtlDllShutdownInProgress`).
+///
+/// At this point other threads (including OS threadpool and WinHTTP workers)
+/// have already been terminated and the OS reclaims all process handles.
+pub(crate) fn process_shutdown_in_progress() -> bool {
+    windows_link::link!("ntdll.dll" "system" fn RtlDllShutdownInProgress() -> u8);
+    unsafe { RtlDllShutdownInProgress() != 0 }
+}
+
 /// Resolve a NUL-terminated export as its exact function-pointer type.
 ///
 /// # Safety
